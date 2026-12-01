@@ -4,6 +4,7 @@ import SwiftUI
 // MARK: - WYSIWYG Markdown Block & Inline Snippets
 
 enum MarkdownSnippet {
+    case body
     case heading1
     case heading2
     case heading3
@@ -137,7 +138,7 @@ enum NoteMarkdownConverter {
             var isItalic = false
             var isStrikethrough = false
             var isUnderlined = false
-            var isYellowHighlight = false
+            var isHighlighted = false
 
             static let plain = InlineStyle()
         }
@@ -162,14 +163,14 @@ enum NoteMarkdownConverter {
                 let isItalic = traits.contains(.italicFontMask) || obliq > 0.05
                 let isUnderlined = ((attrs[.underlineStyle] as? NSNumber)?.intValue ?? 0) != 0
                 let isStrikethrough = ((attrs[.strikethroughStyle] as? NSNumber)?.intValue ?? 0) != 0 && !rawLine.hasPrefix("☑ ")
-                let isYellowHighlight = Self.isYellowHighlightColor(bgColor)
+                let isHighlighted = Self.highlightColor(for: bgColor) != nil
                 style = InlineStyle(
                     isCode: false,
                     isBold: isBold,
                     isItalic: isItalic,
                     isStrikethrough: isStrikethrough,
                     isUnderlined: isUnderlined,
-                    isYellowHighlight: isYellowHighlight
+                    isHighlighted: isHighlighted
                 )
             }
 
@@ -204,7 +205,7 @@ enum NoteMarkdownConverter {
                 if style.isItalic { core = "*\(core)*" }
                 if style.isStrikethrough { core = "~~\(core)~~" }
                 if style.isUnderlined { core = "<u>\(core)</u>" }
-                if style.isYellowHighlight { core = "==\(core)==" }
+                if style.isHighlighted { core = "==\(core)==" }
             }
 
             result += String(leadingSpaces) + core + String(trailingSpaces)
@@ -239,16 +240,19 @@ enum NoteMarkdownConverter {
         return "![图片](\(target))"
     }
 
-    static func isYellowHighlightColor(_ color: NSColor?) -> Bool {
-        guard let rgb = color?.usingColorSpace(.sRGB) else { return false }
-        return rgb.redComponent > 0.8 && rgb.greenComponent > 0.65 && rgb.blueComponent < 0.45
+    static func highlightColor(for color: NSColor?) -> NoteHighlightColor? {
+        NoteHighlightColor.match(from: color)
+    }
+
+    static func isHighlightColor(_ color: NSColor?) -> Bool {
+        highlightColor(for: color) != nil
     }
 
     /// Detects subtle neutral inline-code background color so CJK/Emoji runs (where AppKit drops
     /// the `.monoSpace` font trait during glyph fallback) retain inline-code identity across RTF saves.
     static func isInlineCodeBackgroundColor(_ color: NSColor?) -> Bool {
         guard let rgb = color?.usingColorSpace(.sRGB) else { return false }
-        guard rgb.alphaComponent > 0.01, !isYellowHighlightColor(color) else { return false }
+        guard rgb.alphaComponent > 0.01, !isHighlightColor(color) else { return false }
         let maxC = max(rgb.redComponent, rgb.greenComponent, rgb.blueComponent)
         let minC = min(rgb.redComponent, rgb.greenComponent, rgb.blueComponent)
         return (maxC - minC) < 0.12 && (rgb.alphaComponent <= 0.35 || minC > 0.75)

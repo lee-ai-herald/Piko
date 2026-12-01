@@ -3,12 +3,52 @@ import QuartzCore
 import SwiftUI
 
 private final class PinnedFloatingPanel: NSPanel {
+    /// Set across system sleep, display sleep, and screen lock/unlock so the next mouse interaction
+    /// cleanly re-establishes WindowServer key-window routing even if AppKit's local key state went stale.
+    var needsKeyFocusRecovery = false
+
     override var canBecomeKey: Bool {
         true
     }
 
     override var canBecomeMain: Bool {
-        false
+        !styleMask.contains(.nonactivatingPanel)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown || event.type == .rightMouseDown {
+            ensureInteractiveKeyFocus(for: event)
+        }
+        super.sendEvent(event)
+    }
+
+    private func ensureInteractiveKeyFocus(for event: NSEvent) {
+        // Never steal focus from a presented modal sheet or react to clicks in the outer shadow margin.
+        guard attachedSheet == nil, contentView?.hitTest(event.locationInWindow) != nil else { return }
+
+        let isNonActivating = styleMask.contains(.nonactivatingPanel)
+        if isNonActivating {
+            if needsKeyFocusRecovery {
+                needsKeyFocusRecovery = false
+                if isKeyWindow {
+                    // Break stale AppKit key state so WindowServer re-grants key focus cleanly.
+                    makeFirstResponder(nil)
+                    orderOut(nil)
+                }
+                orderFrontRegardless()
+                makeKey()
+            } else if !isKeyWindow {
+                makeKey()
+            }
+        } else {
+            needsKeyFocusRecovery = false
+            if !NSApp.isActive {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            if !isKeyWindow {
+                makeKeyAndOrderFront(nil)
+            }
+        }
     }
 }
 
@@ -24,6 +64,10 @@ struct WindowDragHandle: NSViewRepresentable {
 
 private final class DraggableAreaNSView: NSView {
     override var mouseDownCanMoveWindow: Bool {
+        true
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }
 
@@ -142,8 +186,8 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
     static let maxMiniListSize = NSSize(width: 460, height: 780)
 
     static let collapsedHeight: CGFloat = 44
-    private static let defaultScreenInset: CGFloat = 20
-    private static let cornerInset: CGFloat = 16
+    private static let defaultScreenInset: CGFloat = 22
+    private static let cornerInset: CGFloat = 22
 
     private static let smoothFrameEase = CAMediaTimingFunction(controlPoints: 0.22, 0.94, 0.32, 1.0)
     private static let fadeOutCurve = CAMediaTimingFunction(controlPoints: 0.32, 0.0, 0.22, 1.0)
@@ -156,6 +200,7 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
     private var mainPanel: PinnedFloatingPanel?
     private var miniPanel: PinnedFloatingPanel?
     private var hasScheduledMiniPrewarm = false
+    private var pendingMainPanelRecreation = false
 
     private var expandedCardFrameBeforeSpecialMode: NSRect?
     private var customMiniListSize = NSSize(width: miniWidth, height: miniDefaultListHeight)
@@ -164,7 +209,10 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
     private var frameAnimationToken = 0
     private var pendingFrameSaveWork: DispatchWorkItem?
     private var pendingFrameToSave: NSRect?
-    private var screenObservers: [NSObjectProtocol] = []
+    private var wakeRecoveryWork: DispatchWorkItem?
+    private var defaultCenterObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
 
     private override init() {
         super.init()
@@ -177,23 +225,126 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
                 self?.clampPanelsToVisibleScreens()
             }
         }
-        let wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
+        defaultCenterObservers = [screenObserver]
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let sleepNames: [Notification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification
+        ]
+        let wakeNames: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ]
+        workspaceObservers = sleepNames.map { name in
+            workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.markPanelsForWakeRecovery()
+                }
+            }
+        } + wakeNames.map { name in
+            workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleSystemWakeOrUnlock()
+                }
+            }
+        }
+
+        let distributedCenter = DistributedNotificationCenter.default()
+        let lockObserver = distributedCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.clampPanelsToVisibleScreens()
+                self?.markPanelsForWakeRecovery()
             }
         }
-        screenObservers = [screenObserver, wakeObserver]
+        let unlockObserver = distributedCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWakeOrUnlock()
+            }
+        }
+        distributedObservers = [lockObserver, unlockObserver]
     }
 
     deinit {
-        for observer in screenObservers {
+        for observer in defaultCenterObservers {
             NotificationCenter.default.removeObserver(observer)
+        }
+        for observer in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
+        for observer in distributedObservers {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
+    }
+
+    private func markPanelsForWakeRecovery() {
+        mainPanel?.needsKeyFocusRecovery = true
+        miniPanel?.needsKeyFocusRecovery = true
+    }
+
+    private func handleSystemWakeOrUnlock() {
+        markPanelsForWakeRecovery()
+        wakeRecoveryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.performPostWakeRecovery()
+            }
+        }
+        wakeRecoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func performPostWakeRecovery() {
+        wakeRecoveryWork = nil
+        clampPanelsToVisibleScreens()
+
+        guard PinnedRemindersStore.shared.isPanelVisible else { return }
+        let activePanel = isCornerMiniMode ? miniPanel : mainPanel
+        guard let panel = activePanel, panel.isVisible, !panel.isMiniaturized else { return }
+
+        // If the user already clicked and recovered focus before this settle timer fired, avoid interrupting input.
+        guard panel.needsKeyFocusRecovery else { return }
+
+        if let sheet = panel.attachedSheet {
+            if isCornerMiniMode {
+                applyMiniWindowLevel(to: panel)
+            } else {
+                applyMainWindowLevel(to: panel)
+            }
+            sheet.makeFirstResponder(nil)
+            sheet.orderFrontRegardless()
+            panel.needsKeyFocusRecovery = false
+            return
+        }
+
+        // Re-register the visible panel with WindowServer cleanly after sleep/lock so stale key-window
+        // and input-context state never blocks direct text editing on wake.
+        panel.makeFirstResponder(nil)
+        panel.orderOut(nil)
+        if isCornerMiniMode {
+            applyMiniWindowLevel(to: panel)
+        } else {
+            applyMainWindowLevel(to: panel)
+        }
+
+        let nonPanelKeyWindow = (NSApp.keyWindow != nil && !(NSApp.keyWindow is NSPanel)) ? NSApp.keyWindow : nil
+        if let keyWin = nonPanelKeyWindow, keyWin !== panel {
+            panel.order(.below, relativeTo: keyWin.windowNumber)
+        } else if isCornerMiniMode || UserPreferences.shared.isBoardAlwaysOnTop {
+            panel.orderFrontRegardless()
+        } else {
+            panel.orderFront(nil)
+        }
+        panel.needsKeyFocusRecovery = false
     }
 
     func flushPendingFrameSave() {
@@ -384,6 +535,9 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         CATransaction.commit()
 
         incoming.alphaValue = 1
+        if let floatingIncoming = incoming as? PinnedFloatingPanel {
+            floatingIncoming.needsKeyFocusRecovery = false
+        }
         incoming.orderFrontRegardless()
         incoming.makeKey()
 
@@ -457,13 +611,14 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
 
     var isVisiblePanelInForeground: Bool {
         if isCornerMiniMode {
-            return miniPanel?.isVisible == true
+            guard let miniPanel, miniPanel.isVisible else { return false }
+            return !miniPanel.needsKeyFocusRecovery
         }
         guard let mainPanel, mainPanel.isVisible else { return false }
         if UserPreferences.shared.isBoardAlwaysOnTop {
-            return true
+            return !mainPanel.needsKeyFocusRecovery
         }
-        return NSApp.isActive && mainPanel.isKeyWindow
+        return NSApp.isActive && mainPanel.isKeyWindow && !mainPanel.needsKeyFocusRecovery
     }
 
     func show() {
@@ -479,9 +634,10 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
                 let screenFrame = currentVisibleFrame(for: mini)
                 let size = clampedMiniSize(for: currentTab, in: screenFrame)
                 let currentCard = cardFrame(from: mini.frame)
+                let maxCardRightX = screenFrame.maxX - Self.shadowInset
                 let originX = (currentCard.maxX - size.width).constrainedTo(
                     min: screenFrame.minX,
-                    max: max(screenFrame.minX, screenFrame.maxX - size.width)
+                    max: max(screenFrame.minX, maxCardRightX - size.width)
                 )
                 let maxCardTopY = screenFrame.maxY - Self.shadowInset
                 let originY = (currentCard.maxY - size.height).constrainedTo(
@@ -495,7 +651,12 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
                 mini.setFrame(targetWindow, display: false)
                 mini.layoutIfNeeded()
                 isProgrammaticFrameUpdate = false
+            } else if mini.needsKeyFocusRecovery && mini.attachedSheet == nil {
+                mini.makeFirstResponder(nil)
+                mini.orderOut(nil)
             }
+            applyMiniWindowLevel(to: mini)
+            mini.needsKeyFocusRecovery = false
             mini.alphaValue = 1
             mini.orderFrontRegardless()
             mini.makeKey()
@@ -508,7 +669,12 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         if PinnedRemindersStore.shared.isCollapsed {
             applyCollapsedState(true)
         }
+        if panel.isVisible && panel.needsKeyFocusRecovery && panel.attachedSheet == nil {
+            panel.makeFirstResponder(nil)
+            panel.orderOut(nil)
+        }
         applyMainWindowLevel(to: panel)
+        panel.needsKeyFocusRecovery = false
         panel.alphaValue = 1
         if UserPreferences.shared.isBoardAlwaysOnTop {
             panel.orderFrontRegardless()
@@ -524,34 +690,110 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         UserPreferences.shared.isBoardAlwaysOnTop.toggle()
     }
 
+    func focusAttachedSheetIfNeeded() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let hostPanel = self.isCornerMiniMode ? self.miniPanel : self.mainPanel
+            guard let sheet = hostPanel?.attachedSheet else { return }
+            if !NSApp.isActive {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            sheet.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func handleAttachedSheetDismissed() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.pendingMainPanelRecreation, self.mainPanel?.attachedSheet == nil {
+                self.syncWindowLevelFromPreferences()
+                return
+            }
+            let hostPanel = self.isCornerMiniMode ? self.miniPanel : self.mainPanel
+            guard let hostPanel, hostPanel.isVisible, hostPanel.attachedSheet == nil else { return }
+            hostPanel.makeKey()
+        }
+    }
+
     func syncWindowLevelFromPreferences() {
-        guard let mainPanel else { return }
-        applyMainWindowLevel(to: mainPanel)
+        guard let existing = mainPanel else { return }
+        let wantsNonActivating = UserPreferences.shared.isBoardAlwaysOnTop
+        let needsRecreation = existing.styleMask.contains(.nonactivatingPanel) != wantsNonActivating
+
+        // AppKit only syncs WindowServer's `_preventsActivation` tag during `NSPanel.init`;
+        // mutating `.nonactivatingPanel` on a live `styleMask` leaves WindowServer desynced.
+        // Rebuild the panel in-place (preserving exact frame & constraints) whenever the mode flips.
+        if needsRecreation {
+            if existing.attachedSheet != nil {
+                pendingMainPanelRecreation = true
+                applyMainWindowLevel(to: existing)
+                return
+            }
+
+            pendingMainPanelRecreation = false
+            modeTransitionToken += 1
+            frameAnimationToken += 1
+            isProgrammaticFrameUpdate = false
+            QuickNotesStore.shared.flushPendingSave()
+
+            let wasVisible = existing.isVisible
+            let savedFrame = existing.frame
+            let savedMinSize = existing.minSize
+            let savedMaxSize = existing.maxSize
+            let settingsKeyWindow = (NSApp.keyWindow != nil && !(NSApp.keyWindow is NSPanel)) ? NSApp.keyWindow : nil
+
+            existing.delegate = nil
+            existing.orderOut(nil)
+            existing.close()
+            self.mainPanel = nil
+
+            let rebuilt = createMainPanel(
+                initialWindowFrame: savedFrame,
+                wantsNonActivating: wantsNonActivating,
+                minSize: savedMinSize,
+                maxSize: savedMaxSize
+            )
+            self.mainPanel = rebuilt
+
+            if wasVisible && !isCornerMiniMode && PinnedRemindersStore.shared.isPanelVisible {
+                rebuilt.alphaValue = 1
+                if let settingsKeyWindow {
+                    rebuilt.order(.below, relativeTo: settingsKeyWindow.windowNumber)
+                } else if wantsNonActivating {
+                    rebuilt.orderFrontRegardless()
+                    rebuilt.makeKey()
+                } else {
+                    NSApp.activate(ignoringOtherApps: true)
+                    rebuilt.makeKeyAndOrderFront(nil)
+                }
+            }
+            return
+        }
+
+        pendingMainPanelRecreation = false
+        applyMainWindowLevel(to: existing)
         let settingsIsActive = NSApp.keyWindow != nil && !(NSApp.keyWindow is NSPanel)
-        if !isCornerMiniMode && UserPreferences.shared.isBoardAlwaysOnTop && PinnedRemindersStore.shared.isPanelVisible && !settingsIsActive {
-            mainPanel.orderFrontRegardless()
+        if !isCornerMiniMode && wantsNonActivating && PinnedRemindersStore.shared.isPanelVisible && !settingsIsActive {
+            existing.orderFrontRegardless()
         }
     }
 
     private func applyMainWindowLevel(to panel: NSPanel) {
         if UserPreferences.shared.isBoardAlwaysOnTop {
-            if !panel.styleMask.contains(.nonactivatingPanel) {
-                panel.styleMask.insert(.nonactivatingPanel)
-            }
+            panel.isFloatingPanel = true
             panel.level = .floating
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            panel.collectionBehavior = [.canJoinAllSpaces, .managed, .fullScreenAuxiliary, .ignoresCycle]
         } else {
-            if panel.styleMask.contains(.nonactivatingPanel) {
-                panel.styleMask.remove(.nonactivatingPanel)
-            }
+            panel.isFloatingPanel = false
             panel.level = .normal
             panel.collectionBehavior = [.managed, .participatesInCycle]
         }
     }
 
     private func applyMiniWindowLevel(to panel: NSPanel) {
+        panel.isFloatingPanel = true
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.collectionBehavior = [.canJoinAllSpaces, .managed, .fullScreenAuxiliary, .ignoresCycle]
     }
 
     func hide() {
@@ -566,10 +808,14 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
             } else {
                 flushPendingFrameSave()
             }
+            mainPanel.makeFirstResponder(nil)
+            mainPanel.needsKeyFocusRecovery = false
             mainPanel.orderOut(nil)
             mainPanel.alphaValue = 1
         }
         if let miniPanel {
+            miniPanel.makeFirstResponder(nil)
+            miniPanel.needsKeyFocusRecovery = false
             miniPanel.orderOut(nil)
             miniPanel.alphaValue = 1
         }
@@ -620,6 +866,7 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         applyMainWindowLevel(to: panel)
 
         let bringFront: () -> Void = {
+            panel.needsKeyFocusRecovery = false
             if UserPreferences.shared.isBoardAlwaysOnTop {
                 panel.orderFrontRegardless()
                 panel.makeKey()
@@ -680,6 +927,7 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         guard shouldAnimateFromMain, let outgoingMain = previousMainPanel else {
             resetLayerImmediately(of: mini)
             resetLayerImmediately(of: previousMainPanel)
+            mini.needsKeyFocusRecovery = false
             mini.alphaValue = 1
             mini.orderFrontRegardless()
             mini.makeKey()
@@ -738,9 +986,10 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         // Anchor the top-right corner so the mini header bar stays completely steady when switching tabs
         let anchorMaxX = currentCard.maxX
         let anchorMaxY = currentCard.maxY
+        let maxCardRightX = screenFrame.maxX - Self.shadowInset
         let originX = (anchorMaxX - size.width).constrainedTo(
             min: screenFrame.minX,
-            max: max(screenFrame.minX, screenFrame.maxX - size.width)
+            max: max(screenFrame.minX, maxCardRightX - size.width)
         )
         let maxCardTopY = screenFrame.maxY - Self.shadowInset
         let originY = (anchorMaxY - size.height).constrainedTo(
@@ -818,6 +1067,7 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         guard shouldAnimateFromMini, let outgoingMini else {
             resetLayerImmediately(of: main)
             resetLayerImmediately(of: outgoingMini)
+            main.needsKeyFocusRecovery = false
             main.alphaValue = 1
             if UserPreferences.shared.isBoardAlwaysOnTop {
                 main.orderFrontRegardless()
@@ -884,15 +1134,15 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
     }
 
     private func topRightCornerCardFrame(for size: NSSize, in screenFrame: NSRect) -> NSRect {
-        let topInset = max(Self.cornerInset, Self.shadowInset)
-        let maxW = max(Self.minMiniListSize.width, screenFrame.width - Self.cornerInset)
-        let maxH = max(Self.miniPomodoroHeight, screenFrame.height - topInset)
+        let edgeInset = max(Self.cornerInset, Self.shadowInset)
+        let maxW = max(Self.minMiniListSize.width, screenFrame.width - edgeInset)
+        let maxH = max(Self.miniPomodoroHeight, screenFrame.height - edgeInset)
         let fitted = NSSize(width: min(size.width, maxW), height: min(size.height, maxH))
-        let originX = (screenFrame.maxX - fitted.width - Self.cornerInset).constrainedTo(
+        let originX = (screenFrame.maxX - fitted.width - edgeInset).constrainedTo(
             min: screenFrame.minX,
-            max: max(screenFrame.minX, screenFrame.maxX - fitted.width)
+            max: max(screenFrame.minX, screenFrame.maxX - Self.shadowInset - fitted.width)
         )
-        let originY = (screenFrame.maxY - fitted.height - topInset).constrainedTo(
+        let originY = (screenFrame.maxY - fitted.height - edgeInset).constrainedTo(
             min: screenFrame.minY,
             max: max(screenFrame.minY, screenFrame.maxY - Self.shadowInset - fitted.height)
         )
@@ -901,9 +1151,9 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
 
     private func clampedMiniSize(for tab: BoardTab, in screenFrame: NSRect) -> NSSize {
         let base = miniSize(for: tab)
-        let topInset = max(Self.cornerInset, Self.shadowInset)
-        let maxW = max(Self.minMiniListSize.width, screenFrame.width - Self.cornerInset)
-        let maxH = max(Self.miniPomodoroHeight, screenFrame.height - topInset)
+        let edgeInset = max(Self.cornerInset, Self.shadowInset)
+        let maxW = max(Self.minMiniListSize.width, screenFrame.width - edgeInset)
+        let maxH = max(Self.miniPomodoroHeight, screenFrame.height - edgeInset)
         return NSSize(width: min(base.width, maxW), height: min(base.height, maxH))
     }
 
@@ -1034,7 +1284,15 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
     // MARK: - Panel creation
 
     private func ensureMainPanel() -> PinnedFloatingPanel {
+        let wantsNonActivating = UserPreferences.shared.isBoardAlwaysOnTop
         if let existing = mainPanel {
+            if existing.styleMask.contains(.nonactivatingPanel) != wantsNonActivating,
+               existing.attachedSheet == nil {
+                syncWindowLevelFromPreferences()
+                if let rebuilt = mainPanel {
+                    return rebuilt
+                }
+            }
             return existing
         }
 
@@ -1042,9 +1300,27 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         expandedCardFrameBeforeSpecialMode = initialCardFrame
         let initialWindowFrame = paddedWindowFrame(for: initialCardFrame)
 
+        let newPanel = createMainPanel(
+            initialWindowFrame: initialWindowFrame,
+            wantsNonActivating: wantsNonActivating
+        )
+        self.mainPanel = newPanel
+        return newPanel
+    }
+
+    private func createMainPanel(
+        initialWindowFrame: NSRect,
+        wantsNonActivating: Bool,
+        minSize: NSSize? = nil,
+        maxSize: NSSize? = nil
+    ) -> PinnedFloatingPanel {
+        let styleMask: NSWindow.StyleMask = wantsNonActivating
+            ? [.borderless, .nonactivatingPanel, .resizable]
+            : [.borderless, .resizable]
+
         let newPanel = PinnedFloatingPanel(
             contentRect: initialWindowFrame,
-            styleMask: [.borderless, .nonactivatingPanel, .resizable],
+            styleMask: styleMask,
             backing: .buffered,
             defer: false
         )
@@ -1054,12 +1330,13 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         // Disable WindowServer's dynamic alpha-mask shadow so GPU layer transitions run at locked 120Hz;
         // crisp drop shadow is rendered inside the padded card layer.
         newPanel.hasShadow = false
+        newPanel.animationBehavior = .none
         newPanel.hidesOnDeactivate = false
         newPanel.isMovableByWindowBackground = false
         newPanel.isReleasedWhenClosed = false
         applyMainWindowLevel(to: newPanel)
-        newPanel.minSize = paddedSize(for: Self.minExpandedSize)
-        newPanel.maxSize = paddedSize(for: Self.maxExpandedSize)
+        newPanel.minSize = minSize ?? paddedSize(for: Self.minExpandedSize)
+        newPanel.maxSize = maxSize ?? paddedSize(for: Self.maxExpandedSize)
         newPanel.delegate = self
 
         newPanel.contentView = ShadowPassthroughContainerView(
@@ -1070,8 +1347,6 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         isProgrammaticFrameUpdate = true
         newPanel.setFrame(initialWindowFrame, display: false)
         isProgrammaticFrameUpdate = false
-
-        self.mainPanel = newPanel
         return newPanel
     }
 
@@ -1095,6 +1370,7 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         newPanel.isOpaque = false
         newPanel.backgroundColor = .clear
         newPanel.hasShadow = false
+        newPanel.animationBehavior = .none
         newPanel.hidesOnDeactivate = false
         newPanel.isMovableByWindowBackground = false
         newPanel.isReleasedWhenClosed = false

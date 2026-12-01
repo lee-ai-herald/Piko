@@ -23,6 +23,7 @@ private enum PreferencesKeys {
     static let completedTimeRange = "completedTimeRange"
     static let clipboardMaxItems = "clipboardMaxItems"
     static let defaultNoteColorTag = "defaultNoteColorTag"
+    static let preferredNoteHighlightColor = "preferredNoteHighlightColor"
     static let isNoteMarkdownEnabled = "isNoteMarkdownEnabled"
     static let pomodoroFocusMinutes = "pomodoroFocusMinutes"
     static let pomodoroShortBreakMinutes = "pomodoroShortBreakMinutes"
@@ -237,6 +238,18 @@ class UserPreferences: ObservableObject {
     }() {
         didSet {
             Self.defaults.set(defaultNoteColorTag.rawValue, forKey: PreferencesKeys.defaultNoteColorTag)
+        }
+    }
+
+    @Published var preferredNoteHighlightColor: NoteHighlightColor = {
+        guard let raw = defaults.string(forKey: PreferencesKeys.preferredNoteHighlightColor),
+              let color = NoteHighlightColor(rawValue: raw) else {
+            return .yellow
+        }
+        return color
+    }() {
+        didSet {
+            Self.defaults.set(preferredNoteHighlightColor.rawValue, forKey: PreferencesKeys.preferredNoteHighlightColor)
         }
     }
 

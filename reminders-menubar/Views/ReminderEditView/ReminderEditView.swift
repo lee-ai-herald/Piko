@@ -340,6 +340,10 @@ struct ReminderEditView: View {
                     ?? RemindersService.shared.getDefaultCalendar()
                     ?? editableCalendars.first
             }
+            PinnedPanelController.shared.focusAttachedSheetIfNeeded()
+        }
+        .onDisappear {
+            PinnedPanelController.shared.handleAttachedSheetDismissed()
         }
     }
 

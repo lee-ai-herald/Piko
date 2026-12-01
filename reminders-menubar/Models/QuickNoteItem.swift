@@ -1,4 +1,129 @@
+import Cocoa
 import SwiftUI
+
+enum NoteHighlightColor: String, Codable, CaseIterable, Identifiable {
+    case yellow
+    case orange
+    case green
+    case blue
+    case pink
+    case purple
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .yellow: return "暖黄"
+        case .orange: return "暖橙"
+        case .green: return "青绿"
+        case .blue: return "晴蓝"
+        case .pink: return "樱粉"
+        case .purple: return "淡紫"
+        }
+    }
+
+    var srgbComponents: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
+        switch self {
+        case .yellow: return (1.00, 0.84, 0.16, 0.46)
+        case .orange: return (1.00, 0.58, 0.22, 0.38)
+        case .green:  return (0.24, 0.84, 0.48, 0.36)
+        case .blue:   return (0.26, 0.66, 1.00, 0.34)
+        case .pink:   return (1.00, 0.42, 0.60, 0.36)
+        case .purple: return (0.72, 0.48, 1.00, 0.35)
+        }
+    }
+
+    /// Background highlight color applied to `NSTextView` attributed text and persisted via RTF.
+    var nsColor: NSColor {
+        let c = srgbComponents
+        return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: c.a)
+    }
+
+    /// Crisp swatch color for toolbar underline indicators and color picker dots.
+    var swatchColor: Color {
+        switch self {
+        case .yellow: return Color(red: 0.96, green: 0.76, blue: 0.12)
+        case .orange: return Color(red: 0.96, green: 0.52, blue: 0.16)
+        case .green:  return Color(red: 0.20, green: 0.74, blue: 0.42)
+        case .blue:   return Color(red: 0.22, green: 0.56, blue: 0.96)
+        case .pink:   return Color(red: 0.94, green: 0.36, blue: 0.54)
+        case .purple: return Color(red: 0.62, green: 0.40, blue: 0.94)
+        }
+    }
+
+    var swatchNSColor: NSColor {
+        switch self {
+        case .yellow: return NSColor(srgbRed: 0.96, green: 0.76, blue: 0.12, alpha: 1.0)
+        case .orange: return NSColor(srgbRed: 0.96, green: 0.52, blue: 0.16, alpha: 1.0)
+        case .green:  return NSColor(srgbRed: 0.20, green: 0.74, blue: 0.42, alpha: 1.0)
+        case .blue:   return NSColor(srgbRed: 0.22, green: 0.56, blue: 0.96, alpha: 1.0)
+        case .pink:   return NSColor(srgbRed: 0.94, green: 0.36, blue: 0.54, alpha: 1.0)
+        case .purple: return NSColor(srgbRed: 0.62, green: 0.40, blue: 0.94, alpha: 1.0)
+        }
+    }
+
+    /// Soft active button fill in the editor bottom formatting bar.
+    var activeButtonFill: Color {
+        switch self {
+        case .yellow: return Color(red: 1.0, green: 0.86, blue: 0.22).opacity(0.62)
+        default:      return swatchColor.opacity(0.24)
+        }
+    }
+
+    /// High-contrast icon foreground when the highlight button is active.
+    var activeForeground: Color {
+        switch self {
+        case .yellow: return Color(red: 0.56, green: 0.39, blue: 0.0)
+        default:      return swatchColor
+        }
+    }
+
+    /// Renders a crisp non-template circular swatch icon suitable for native macOS `Menu` & `NSMenu` items.
+    func menuSwatchImage(diameter: CGFloat = 10) -> NSImage {
+        let size = NSSize(width: diameter + 2, height: diameter + 2)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let dotRect = rect.insetBy(dx: 1, dy: 1)
+            let path = NSBezierPath(ovalIn: dotRect)
+            self.swatchNSColor.setFill()
+            path.fill()
+            NSColor.labelColor.withAlphaComponent(0.18).setStroke()
+            path.lineWidth = 0.6
+            path.stroke()
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    /// Matches a decoded RTF background `NSColor` back to its canonical `NoteHighlightColor`.
+    static func match(from color: NSColor?) -> NoteHighlightColor? {
+        guard let rgb = color?.usingColorSpace(.sRGB) else { return nil }
+        guard rgb.alphaComponent > 0.08 else { return nil }
+        let r = rgb.redComponent
+        let g = rgb.greenComponent
+        let b = rgb.blueComponent
+        let chroma = max(r, max(g, b)) - min(r, min(g, b))
+        // Reject neutral gray/black/white (such as inline-code background).
+        guard chroma >= 0.15 else { return nil }
+
+        var bestMatch: NoteHighlightColor?
+        var bestDistSq: CGFloat = .greatestFiniteMagnitude
+        for candidate in Self.allCases {
+            let c = candidate.srgbComponents
+            let dr = r - c.r
+            let dg = g - c.g
+            let db = b - c.b
+            let distSq = dr * dr + dg * dg + db * db
+            if distSq < bestDistSq {
+                bestDistSq = distSq
+                bestMatch = candidate
+            }
+        }
+        // Threshold 0.36^2 ≈ 0.13 cleanly absorbs minor color-space rounding & legacy yellow shades.
+        guard bestDistSq <= 0.13 else { return nil }
+        return bestMatch
+    }
+}
 
 enum NoteColorTag: String, Codable, CaseIterable, Identifiable {
     case yellow

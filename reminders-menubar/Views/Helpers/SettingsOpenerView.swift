@@ -269,8 +269,10 @@ private struct SettingsOpenerHiddenWindow: NSViewRepresentable {
 
         private func applyHiddenBehavior() {
             guard let window else { return }
-            window.collectionBehavior.insert([.ignoresCycle, .transient])
+            window.collectionBehavior.remove([.moveToActiveSpace, .managed, .stationary])
+            window.collectionBehavior.insert([.ignoresCycle, .transient, .canJoinAllSpaces])
             window.isExcludedFromWindowsMenu = true
+            window.ignoresMouseEvents = true
         }
 
         deinit {

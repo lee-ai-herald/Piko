@@ -386,7 +386,9 @@ private struct QuickNoteCardRow: View {
                 store.copyNoteAsMarkdown(note)
             }
             Button("添加到规划板") {
-                let text = note.fullCopyableText
+                store.flushActiveEditors()
+                let latest = store.notes.first(where: { $0.id == note.id }) ?? note
+                let text = latest.fullCopyableText
                 guard !text.isEmpty else { return }
                 guard RemindersService.shared.isAuthorized else {
                     AppDelegate.shared?.openRemindersPermissionFlow()
@@ -415,22 +417,16 @@ private struct NoteEditorPane: View {
 
     @ObservedObject private var store = QuickNotesStore.shared
     @ObservedObject private var userPreferences = UserPreferences.shared
-    @StateObject private var formattingController = NoteFormattingController()
+    /// Intentionally stored in `@State` (not `@StateObject`) so high-frequency cursor/format/selection
+    /// updates only redraw `NoteEditorBottomBar` and `NoteEditorFloatingPickerOverlay`, never the full
+    /// `NoteEditorPane` or `PlaceholderNoteTextView.updateNSView`.
+    @State private var formattingController = NoteFormattingController()
     @State private var editorId = UUID()
     @State private var titleText: String
     @State private var bodyText: String
-    @State private var selectedText = ""
     @State private var sentToBoardMessage: String?
     @State private var sentToBoardIsError = false
     @State private var toastWorkItem: DispatchWorkItem?
-
-    private var selectedNonEmptyLineCount: Int {
-        selectedText
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .count
-    }
 
     init(
         note: QuickNoteItem,
@@ -464,67 +460,88 @@ private struct NoteEditorPane: View {
             Divider().opacity(0.28)
 
             // Seamless sticky-note paper: Title flows directly into WYSIWYG Body
-            TextField("便签标题（可选）", text: $titleText)
-                .textFieldStyle(.plain)
-                .font(.system(size: isMiniMode ? 13.5 : 15.5, weight: .semibold))
-                .foregroundColor(.primary)
-                .padding(.horizontal, isMiniMode ? 12 : 16)
-                .padding(.top, isMiniMode ? 10 : 14)
-                .padding(.bottom, 4)
-                .onChange(of: titleText) { newValue in
-                    store.updateNote(id: note.id, title: newValue)
+            ZStack(alignment: .bottomLeading) {
+                VStack(alignment: .leading, spacing: 0) {
+                    TextField("便签标题（可选）", text: $titleText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: isMiniMode ? 13.5 : 15.5, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .padding(.horizontal, isMiniMode ? 12 : 16)
+                        .padding(.top, isMiniMode ? 10 : 14)
+                        .padding(.bottom, 4)
+                        .onChange(of: titleText) { newValue in
+                            formattingController.dismissPicker()
+                            store.updateNote(id: note.id, title: newValue)
+                        }
+
+                    PlaceholderNoteTextView(
+                        text: $bodyText,
+                        placeholder: userPreferences.isNoteMarkdownEnabled
+                            ? "支持粘贴图片与 Markdown：# 标题、- [ ] 待办、**加粗**、==高亮==、`代码`"
+                            : "随便记点什么… 支持 ⌘V 粘贴图片、选中文字加粗或加入规划板",
+                        fontSize: isMiniMode ? 12.5 : 13,
+                        horizontalInset: isMiniMode ? 8 : 12,
+                        verticalInset: 4,
+                        lineSpacing: 3.5,
+                        isRichTextEnabled: true,
+                        isLiveMarkdownEnabled: userPreferences.isNoteMarkdownEnabled,
+                        allowImageAttachments: true,
+                        isActive: isActiveTab,
+                        noteRevision: liveNote.revision,
+                        editorId: editorId,
+                        lastEditOriginId: store.lastEditOriginByNoteId[note.id],
+                        initialRTFData: liveNote.rtfData,
+                        initialImageFileNames: liveNote.imageFileNames,
+                        formattingController: formattingController,
+                        imageLoader: { fileName in
+                            QuickNotesStore.shared.image(for: fileName)
+                        },
+                        imageURLResolver: { fileName in
+                            QuickNotesStore.shared.imageURL(for: fileName)
+                        },
+                        onStoreImage: { image, rawPNG in
+                            QuickNotesStore.shared.storeImage(image, rawPNGData: rawPNG)
+                        },
+                        onRichContentChanged: { plain, rtf, images in
+                            store.updateNote(
+                                id: note.id,
+                                content: plain,
+                                rtfData: .some(rtf),
+                                imageFileNames: images,
+                                originEditorId: editorId
+                            )
+                        },
+                        onSendSelectionToBoard: { selected, splitByLine in
+                            sendTextToBoard(selected, splitByLine: splitByLine)
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
-            PlaceholderNoteTextView(
-                text: $bodyText,
-                placeholder: userPreferences.isNoteMarkdownEnabled
-                    ? "支持粘贴图片与 Markdown：# 标题、- [ ] 待办、**加粗**、==标黄==、`代码`"
-                    : "随便记点什么… 支持 ⌘V 粘贴图片、选中文字加粗或加入规划板",
-                fontSize: isMiniMode ? 12.5 : 13,
-                horizontalInset: isMiniMode ? 8 : 12,
-                verticalInset: 4,
-                lineSpacing: 3.5,
-                isRichTextEnabled: true,
-                isLiveMarkdownEnabled: userPreferences.isNoteMarkdownEnabled,
-                allowImageAttachments: true,
-                isActive: isActiveTab,
-                noteRevision: liveNote.revision,
-                editorId: editorId,
-                lastEditOriginId: store.lastEditOriginByNoteId[note.id],
-                initialRTFData: liveNote.rtfData,
-                initialImageFileNames: liveNote.imageFileNames,
-                formattingController: formattingController,
-                imageLoader: { fileName in
-                    QuickNotesStore.shared.image(for: fileName)
-                },
-                imageURLResolver: { fileName in
-                    QuickNotesStore.shared.imageURL(for: fileName)
-                },
-                onStoreImage: { image, rawPNG in
-                    QuickNotesStore.shared.storeImage(image, rawPNGData: rawPNG)
-                },
-                onRichContentChanged: { plain, rtf, images in
-                    store.updateNote(
-                        id: note.id,
-                        content: plain,
-                        rtfData: .some(rtf),
-                        imageFileNames: images,
-                        originEditorId: editorId
-                    )
-                },
-                onSelectionChanged: { selected in
-                    selectedText = selected
-                },
-                onSendSelectionToBoard: { selected, splitByLine in
-                    sendTextToBoard(selected, splitByLine: splitByLine)
-                }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Isolated 120Hz floating glass palette for Highlight colors & Paragraph styles
+                // (never triggers NSMenu modal freeze or dims NSTextView selection).
+                NoteEditorFloatingPickerOverlay(
+                    formattingController: formattingController,
+                    accentColor: liveNote.colorTag.accentColor,
+                    isMiniMode: isMiniMode
+                )
+            }
 
             Divider().opacity(0.24)
 
-            // Integrated Bottom Bar: Formatting Controls + Selection-to-Board / Status
-            bottomIntegratedBar
+            // Isolated Bottom Bar: Formatting Controls + Selection-to-Board / Live Status
+            NoteEditorBottomBar(
+                formattingController: formattingController,
+                isMiniMode: isMiniMode,
+                accentColor: liveNote.colorTag.accentColor,
+                titleCharCount: titleText.count,
+                imageCount: liveNote.imageFileNames.count,
+                relativeTimeText: liveNote.relativeTimeText,
+                sentToBoardMessage: sentToBoardMessage,
+                sentToBoardIsError: sentToBoardIsError,
+                onPickImages: pickAndInsertImages,
+                onSendSelectionToBoard: sendTextToBoard
+            )
         }
         .background(liveNote.colorTag.paperTint)
         .onChange(of: liveNote.title) { external in
@@ -533,7 +550,15 @@ private struct NoteEditorPane: View {
         .onChange(of: liveNote.content) { external in
             if external != bodyText { bodyText = external }
         }
+        .onChange(of: isActiveTab) { active in
+            if !active {
+                formattingController.dismissPicker()
+                formattingController.flushPendingSync()
+            }
+        }
         .onDisappear {
+            formattingController.dismissPicker()
+            formattingController.flushPendingSync()
             store.flushPendingSave()
         }
     }
@@ -614,6 +639,7 @@ private struct NoteEditorPane: View {
                     ForEach(NoteColorTag.allCases) { tag in
                         let selected = liveNote.colorTag == tag
                         Button {
+                            formattingController.dismissPicker()
                             store.updateNote(id: note.id, colorTag: tag)
                         } label: {
                             ZStack {
@@ -638,7 +664,10 @@ private struct NoteEditorPane: View {
             Spacer(minLength: 4)
 
             if isMiniMode, let onCreateNote {
-                Button(action: onCreateNote) {
+                Button {
+                    formattingController.dismissPicker()
+                    onCreateNote()
+                } label: {
                     HStack(spacing: 2.5) {
                         Image(systemName: "plus")
                             .font(.system(size: 9, weight: .bold))
@@ -656,6 +685,7 @@ private struct NoteEditorPane: View {
             }
 
             Button {
+                formattingController.dismissPicker()
                 userPreferences.isNoteMarkdownEnabled.toggle()
             } label: {
                 HStack(spacing: 3) {
@@ -687,6 +717,7 @@ private struct NoteEditorPane: View {
                   : "Markdown 所写即所见：已关闭（点击开启）")
 
             Button {
+                formattingController.dismissPicker()
                 store.togglePin(id: note.id)
             } label: {
                 Image(systemName: liveNote.isPinned ? "pin.fill" : "pin")
@@ -703,6 +734,7 @@ private struct NoteEditorPane: View {
             .help(liveNote.isPinned ? "取消置顶" : "置顶便签")
 
             Button {
+                formattingController.dismissPicker()
                 store.copyNote(liveNote)
             } label: {
                 HStack(spacing: 3) {
@@ -726,6 +758,7 @@ private struct NoteEditorPane: View {
             .help(isJustCopied ? "已复制全文" : "复制全文")
 
             Button {
+                formattingController.dismissPicker()
                 store.deleteNote(id: note.id)
                 if !isMiniMode, onBackToList != nil {
                     onBackToList?()
@@ -745,23 +778,101 @@ private struct NoteEditorPane: View {
         .background(liveNote.colorTag.accentColor.opacity(0.08))
     }
 
-    // MARK: - Integrated Bottom Bar (Format Tools + Selection-to-Board / Auto-Save)
+    private func pickAndInsertImages() {
+        formattingController.dismissPicker()
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.level = .modalPanel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { response in
+            guard response == .OK else { return }
+            for url in panel.urls {
+                guard let data = try? Data(contentsOf: url),
+                      data.count <= 32 * 1024 * 1024,
+                      let image = NSImage(data: data) else { continue }
+                let rawPNG = url.pathExtension.lowercased() == "png" ? data : nil
+                formattingController.apply(.insertImage(image, rawPNG))
+            }
+        }
+    }
 
-    private var bottomIntegratedBar: some View {
+    private func sendTextToBoard(_ text: String, splitByLine: Bool) {
+        formattingController.dismissPicker()
+        guard RemindersService.shared.isAuthorized else {
+            showToast(isMiniMode ? "需先授权提醒" : "请先授予提醒事项权限", isError: true)
+            return
+        }
+        guard !PinnedRemindersStore.shared.allCalendarsExcluded else {
+            showToast(isMiniMode ? "未开启同步列表" : "请先在设置中开启至少一个同步列表", isError: true)
+            return
+        }
+        let count = PinnedRemindersStore.shared.quickCreateFromSelection(text, splitByLine: splitByLine)
+        guard count > 0 else { return }
+        showToast(count == 1 ? "已添加到规划板" : "已添加 \(count) 条任务", isError: false)
+    }
+
+    private func showToast(_ message: String, isError: Bool) {
+        sentToBoardMessage = message
+        sentToBoardIsError = isError
+        toastWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            sentToBoardMessage = nil
+            sentToBoardIsError = false
+        }
+        toastWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6, execute: work)
+    }
+}
+
+// MARK: - Isolated Bottom Formatting Bar & 120Hz Floating Glass Palettes
+
+@MainActor
+private struct NoteEditorBottomBar: View {
+    @ObservedObject var formattingController: NoteFormattingController
+    @ObservedObject private var userPreferences = UserPreferences.shared
+
+    let isMiniMode: Bool
+    let accentColor: Color
+    let titleCharCount: Int
+    let imageCount: Int
+    let relativeTimeText: String
+    let sentToBoardMessage: String?
+    let sentToBoardIsError: Bool
+    let onPickImages: () -> Void
+    let onSendSelectionToBoard: (String, Bool) -> Void
+
+    private var selectedText: String {
+        formattingController.selectedText
+    }
+
+    private var selectedNonEmptyLineCount: Int {
+        selectedText
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .count
+    }
+
+    var body: some View {
         let format = formattingController.activeFormat
-        let btnW: CGFloat = isMiniMode ? 21 : 23
+        let btnW: CGFloat = isMiniMode ? 20 : 23
+        let canClear = format.hasAnyStyle || !selectedText.isEmpty
 
-        return HStack(spacing: isMiniMode ? 3 : 5) {
-            // Left: Sleek Rich-Text Format Cluster + WYSIWYG Block Menu
-            HStack(spacing: 2) {
+        HStack(spacing: isMiniMode ? 3 : 5) {
+            // Left: Fixed-width formatting cluster (zero layout shift while selecting text)
+            HStack(spacing: isMiniMode ? 1.5 : 2) {
                 NoteFormatToggleButton(
                     symbol: "bold",
                     width: btnW,
                     isActive: format.isBold,
-                    activeFill: liveNote.colorTag.accentColor.opacity(0.22),
-                    activeForeground: liveNote.colorTag.accentColor,
-                    helpText: "加粗 (⌘B / **文字**)"
+                    activeFill: accentColor.opacity(0.22),
+                    activeForeground: accentColor,
+                    helpText: "加粗 (⌘B)"
                 ) {
+                    formattingController.dismissPicker()
                     formattingController.apply(.toggleBold)
                 }
 
@@ -769,10 +880,11 @@ private struct NoteEditorPane: View {
                     symbol: "italic",
                     width: btnW,
                     isActive: format.isItalic,
-                    activeFill: liveNote.colorTag.accentColor.opacity(0.22),
-                    activeForeground: liveNote.colorTag.accentColor,
-                    helpText: "斜体 (⌘I / *文字*)"
+                    activeFill: accentColor.opacity(0.22),
+                    activeForeground: accentColor,
+                    helpText: "斜体 (⌘I)"
                 ) {
+                    formattingController.dismissPicker()
                     formattingController.apply(.toggleItalic)
                 }
 
@@ -780,10 +892,11 @@ private struct NoteEditorPane: View {
                     symbol: "underline",
                     width: btnW,
                     isActive: format.isUnderlined,
-                    activeFill: liveNote.colorTag.accentColor.opacity(0.22),
-                    activeForeground: liveNote.colorTag.accentColor,
+                    activeFill: accentColor.opacity(0.22),
+                    activeForeground: accentColor,
                     helpText: "下划线 (⌘U)"
                 ) {
+                    formattingController.dismissPicker()
                     formattingController.apply(.toggleUnderline)
                 }
 
@@ -791,95 +904,77 @@ private struct NoteEditorPane: View {
                     symbol: "strikethrough",
                     width: btnW,
                     isActive: format.isStrikethrough,
-                    activeFill: liveNote.colorTag.accentColor.opacity(0.22),
-                    activeForeground: liveNote.colorTag.accentColor,
-                    helpText: "删除线 (⇧⌘X / ~~文字~~)"
+                    activeFill: accentColor.opacity(0.22),
+                    activeForeground: accentColor,
+                    helpText: "删除线 (⇧⌘X)"
                 ) {
+                    formattingController.dismissPicker()
                     formattingController.apply(.toggleStrikethrough)
                 }
 
-                // Yellow Highlighter Button with permanent subtle warm-yellow indicator line
+                // Multi-Color Highlighter Split Button (instant 1-click toggle + 120Hz floating palette)
                 NoteHighlightToggleButton(
-                    isActive: format.isHighlighted,
-                    width: btnW
-                ) {
-                    formattingController.apply(.toggleHighlight)
-                }
+                    activeColor: format.highlightColor,
+                    preferredColor: userPreferences.preferredNoteHighlightColor,
+                    isPaletteOpen: formattingController.activePicker == .highlight,
+                    width: btnW,
+                    onQuickToggle: {
+                        formattingController.dismissPicker()
+                        formattingController.apply(.toggleHighlight(nil))
+                    },
+                    onTogglePalette: {
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
+                            formattingController.togglePicker(.highlight)
+                        }
+                    }
+                )
 
-                // Insert Image from Disk (in addition to direct ⌘V paste & drag-drop)
+                // Insert Image from Disk
                 NoteFormatToggleButton(
                     symbol: "photo",
                     width: btnW,
                     isActive: false,
                     activeFill: Color.primary.opacity(0.10),
                     activeForeground: .primary,
-                    helpText: "插入图片（也支持直接 ⌘V 粘贴或拖入）"
+                    helpText: "插入图片（也支持 ⌘V 粘贴或拖入）"
                 ) {
-                    pickAndInsertImages()
+                    onPickImages()
                 }
 
-                // WYSIWYG Block / Heading / Checklist Insert Menu
-                if userPreferences.isNoteMarkdownEnabled {
-                    Menu {
-                        Button("大标题  (# + 空格)") {
-                            formattingController.apply(.insertMarkdown(.heading1))
-                        }
-                        Button("副标题  (## + 空格)") {
-                            formattingController.apply(.insertMarkdown(.heading2))
-                        }
-                        Button("小标题  (### + 空格)") {
-                            formattingController.apply(.insertMarkdown(.heading3))
-                        }
-                        Divider()
-                        Button("可勾选待办  (- [ ] + 空格)") {
-                            formattingController.apply(.insertMarkdown(.checkbox))
-                        }
-                        Button("圆点列表  (- + 空格)") {
-                            formattingController.apply(.insertMarkdown(.bullet))
-                        }
-                        Button("引用块  (> + 空格)") {
-                            formattingController.apply(.insertMarkdown(.quote))
-                        }
-                        Button("行内代码  (`代码`)") {
-                            formattingController.apply(.insertMarkdown(.inlineCode))
-                        }
-                        Divider()
-                        Button("分割线  (--- + 回车)") {
-                            formattingController.apply(.insertMarkdown(.divider))
-                        }
-                    } label: {
-                        Image(systemName: "textformat.size")
-                            .font(.system(size: 10.5, weight: format.headingLevel > 0 ? .bold : .medium))
-                            .foregroundColor(format.headingLevel > 0 ? liveNote.colorTag.accentColor : .secondary)
-                            .frame(width: btnW + 1, height: 22)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                    .fill(format.headingLevel > 0 ? liveNote.colorTag.accentColor.opacity(0.20) : Color.clear)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+                // Paragraph & Heading Formatting Button (replaces misleading Chinese-localized "大小" symbol)
+                NoteParagraphStyleButton(
+                    headingLevel: format.headingLevel,
+                    blockKind: format.blockKind,
+                    isInlineCode: format.isInlineCode,
+                    isPaletteOpen: formattingController.activePicker == .paragraph,
+                    accentColor: accentColor,
+                    width: btnW
+                ) {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
+                        formattingController.togglePicker(.paragraph)
                     }
-                    .modifier(RmbPlainMenuStyle())
-                    .fixedSize()
-                    .help("快速插入标题、待办勾选、引用与代码块")
                 }
 
-                if format.hasAnyStyle || !selectedText.isEmpty {
-                    NoteFormatToggleButton(
-                        symbol: "eraser",
-                        width: btnW,
-                        isActive: false,
-                        activeFill: Color.primary.opacity(0.10),
-                        activeForeground: .primary,
-                        helpText: "清除文字样式 (⌘\\)"
-                    ) {
-                        formattingController.apply(.clearFormatting)
-                    }
+                // Stable-slot Clear Formatting button (dimmed instead of disappearing to eliminate toolbar jitter)
+                NoteFormatToggleButton(
+                    symbol: "eraser",
+                    width: btnW,
+                    isActive: false,
+                    activeFill: Color.primary.opacity(0.10),
+                    activeForeground: .primary,
+                    helpText: "清除文字样式 (⌘\\)"
+                ) {
+                    formattingController.dismissPicker()
+                    formattingController.apply(.clearFormatting)
                 }
+                .opacity(canClear ? 1.0 : 0.30)
+                .disabled(!canClear)
             }
+            .fixedSize(horizontal: true, vertical: false)
 
             Spacer(minLength: 4)
 
-            // Right: Contextual Toast / Selection-to-Board / Subtle Word Count & Save Time
+            // Right: Contextual Toast / Selection-to-Board / Live Word Count
             if let toast = sentToBoardMessage {
                 HStack(spacing: 4) {
                     Image(systemName: sentToBoardIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -906,7 +1001,7 @@ private struct NoteEditorPane: View {
             } else if !selectedText.isEmpty {
                 HStack(spacing: 4) {
                     Button {
-                        sendTextToBoard(selectedText, splitByLine: false)
+                        onSendSelectionToBoard(selectedText, false)
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "plus.circle.fill")
@@ -926,13 +1021,13 @@ private struct NoteEditorPane: View {
 
                     if selectedNonEmptyLineCount > 1 {
                         Button {
-                            sendTextToBoard(selectedText, splitByLine: true)
+                            onSendSelectionToBoard(selectedText, true)
                         } label: {
                             Text("拆分(\(selectedNonEmptyLineCount))")
                                 .font(.system(size: 10, weight: .medium))
                                 .lineLimit(1)
                                 .foregroundColor(.accentColor)
-                                .padding(.horizontal, 6)
+                                .padding(.horizontal, isMiniMode ? 5 : 6)
                                 .padding(.vertical, 3.5)
                                 .background(Capsule().fill(Color.accentColor.opacity(0.14)))
                                 .contentShape(Capsule())
@@ -942,72 +1037,442 @@ private struct NoteEditorPane: View {
                     }
                 }
             } else {
-                let charCount = titleText.count + bodyText.count
-                let imgCount = liveNote.imageFileNames.count
+                let charCount = titleCharCount + formattingController.bodyCharacterCount
                 let countSummary: String = {
-                    if imgCount > 0 {
-                        return charCount > 0 ? "\(charCount) 字 · \(imgCount) 图" : "\(imgCount) 张图片"
+                    if imageCount > 0 {
+                        return charCount > 0 ? "\(charCount) 字 · \(imageCount) 图" : "\(imageCount) 张图片"
                     }
                     return "\(charCount) 字"
                 }()
                 Text(isMiniMode
                      ? countSummary
-                     : "\(countSummary) · \(liveNote.relativeTimeText)")
+                     : "\(countSummary) · \(relativeTimeText)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.secondary.opacity(0.75))
                     .lineLimit(1)
             }
         }
-        .padding(.horizontal, isMiniMode ? 9 : 13)
+        .padding(.horizontal, isMiniMode ? 8 : 13)
         .padding(.vertical, 5.5)
         .frame(minHeight: 32)
-        .background(liveNote.colorTag.accentColor.opacity(0.055))
+        .background(accentColor.opacity(0.055))
+        .contentShape(Rectangle())
+    }
+}
+
+@MainActor
+private struct NoteEditorFloatingPickerOverlay: View {
+    @ObservedObject var formattingController: NoteFormattingController
+    @ObservedObject private var userPreferences = UserPreferences.shared
+
+    let accentColor: Color
+    let isMiniMode: Bool
+
+    var body: some View {
+        if let picker = formattingController.activePicker {
+            Group {
+                switch picker {
+                case .highlight:
+                    highlightColorPalette
+                case .paragraph:
+                    paragraphStylePalette
+                }
+            }
+            .padding(.leading, isMiniMode ? 8 : 12)
+            .padding(.bottom, 7)
+            .transition(.scale(scale: 0.94, anchor: .bottomLeading).combined(with: .opacity))
+            .zIndex(20)
+        }
     }
 
-    private func pickAndInsertImages() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.level = .modalPanel
-        NSApp.activate(ignoringOtherApps: true)
-        panel.begin { response in
-            guard response == .OK else { return }
-            for url in panel.urls {
-                guard let data = try? Data(contentsOf: url),
-                      data.count <= 32 * 1024 * 1024,
-                      let image = NSImage(data: data) else { continue }
-                let rawPNG = url.pathExtension.lowercased() == "png" ? data : nil
-                formattingController.apply(.insertImage(image, rawPNG))
+    private var highlightColorPalette: some View {
+        let activeColor = formattingController.activeFormat.highlightColor
+        let canClearHighlight = activeColor != nil || !formattingController.selectedText.isEmpty
+
+        return HStack(spacing: 2) {
+            ForEach(NoteHighlightColor.allCases) { color in
+                HighlightColorSwatchButton(
+                    color: color,
+                    isSelected: activeColor == color,
+                    isPreferred: activeColor == nil && userPreferences.preferredNoteHighlightColor == color
+                ) {
+                    userPreferences.preferredNoteHighlightColor = color
+                    formattingController.apply(.toggleHighlight(color))
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        formattingController.dismissPicker()
+                    }
+                }
+            }
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.10))
+                .frame(width: 0.75, height: 24)
+                .padding(.horizontal, 2)
+
+            ClearHighlightSwatchButton(isEnabled: canClearHighlight) {
+                formattingController.apply(.removeHighlight)
+                withAnimation(.easeOut(duration: 0.14)) {
+                    formattingController.dismissPicker()
+                }
             }
         }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 6)
+        .background(
+            FloatingOverlayCursorShieldView(controller: formattingController)
+        )
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color(NSColor.windowBackgroundColor).opacity(0.92))
+        )
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.16), radius: 12, x: 0, y: 4)
+        .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
     }
 
-    private func sendTextToBoard(_ text: String, splitByLine: Bool) {
-        guard RemindersService.shared.isAuthorized else {
-            showToast(isMiniMode ? "需先授权提醒" : "请先授予提醒事项权限", isError: true)
-            return
+    private var paragraphStylePalette: some View {
+        let format = formattingController.activeFormat
+
+        return VStack(alignment: .leading, spacing: 6) {
+            // Row 1: Heading Level Segmented Pills (正文 / H1 / H2 / H3)
+            HStack(spacing: 4) {
+                ParagraphHeadingPill(
+                    title: "正文",
+                    fontSize: 11,
+                    isSelected: format.headingLevel == 0 && format.blockKind == .none,
+                    accentColor: accentColor,
+                    helpText: "恢复普通正文"
+                ) {
+                    applySnippetAndClose(.body)
+                }
+
+                ParagraphHeadingPill(
+                    title: "H1",
+                    fontSize: 12.5,
+                    isSelected: format.headingLevel == 1,
+                    accentColor: accentColor,
+                    helpText: "大标题（# + 空格）"
+                ) {
+                    applySnippetAndClose(.heading1)
+                }
+
+                ParagraphHeadingPill(
+                    title: "H2",
+                    fontSize: 11.5,
+                    isSelected: format.headingLevel == 2,
+                    accentColor: accentColor,
+                    helpText: "副标题（## + 空格）"
+                ) {
+                    applySnippetAndClose(.heading2)
+                }
+
+                ParagraphHeadingPill(
+                    title: "H3",
+                    fontSize: 10.5,
+                    isSelected: format.headingLevel == 3,
+                    accentColor: accentColor,
+                    helpText: "小标题（### + 空格）"
+                ) {
+                    applySnippetAndClose(.heading3)
+                }
+            }
+
+            Divider().opacity(0.32)
+
+            // Row 2: Block & Inline Insert Chips
+            HStack(spacing: 3) {
+                ParagraphBlockChipButton(
+                    symbol: "checklist",
+                    label: "待办",
+                    isActive: format.blockKind == .checkbox,
+                    accentColor: accentColor,
+                    helpText: "可勾选待办（- [ ] + 空格）"
+                ) {
+                    applySnippetAndClose(.checkbox)
+                }
+
+                ParagraphBlockChipButton(
+                    symbol: "list.bullet",
+                    label: "列表",
+                    isActive: format.blockKind == .bullet,
+                    accentColor: accentColor,
+                    helpText: "圆点列表（- + 空格）"
+                ) {
+                    applySnippetAndClose(.bullet)
+                }
+
+                ParagraphBlockChipButton(
+                    symbol: "quote.opening",
+                    label: "引用",
+                    isActive: format.blockKind == .quote,
+                    accentColor: accentColor,
+                    helpText: "引用块（> + 空格）"
+                ) {
+                    applySnippetAndClose(.quote)
+                }
+
+                ParagraphBlockChipButton(
+                    symbol: "chevron.left.forwardslash.chevron.right",
+                    label: "代码",
+                    isActive: format.isInlineCode,
+                    accentColor: accentColor,
+                    helpText: "行内代码"
+                ) {
+                    applySnippetAndClose(.inlineCode)
+                }
+
+                ParagraphBlockChipButton(
+                    symbol: "minus",
+                    label: "分割线",
+                    isActive: false,
+                    accentColor: accentColor,
+                    helpText: "分割线（--- + 回车）"
+                ) {
+                    applySnippetAndClose(.divider)
+                }
+            }
         }
-        guard !PinnedRemindersStore.shared.allCalendarsExcluded else {
-            showToast(isMiniMode ? "未开启同步列表" : "请先在设置中开启至少一个同步列表", isError: true)
-            return
-        }
-        let count = PinnedRemindersStore.shared.quickCreateFromSelection(text, splitByLine: splitByLine)
-        guard count > 0 else { return }
-        showToast(count == 1 ? "已添加到规划板" : "已添加 \(count) 条任务", isError: false)
+        .frame(width: 232)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .background(
+            FloatingOverlayCursorShieldView(controller: formattingController)
+        )
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color(NSColor.windowBackgroundColor).opacity(0.92))
+        )
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.16), radius: 12, x: 0, y: 4)
+        .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
     }
 
-    private func showToast(_ message: String, isError: Bool) {
-        sentToBoardMessage = message
-        sentToBoardIsError = isError
-        toastWorkItem?.cancel()
-        let work = DispatchWorkItem {
-            sentToBoardMessage = nil
-            sentToBoardIsError = false
+    private func applySnippetAndClose(_ snippet: MarkdownSnippet) {
+        formattingController.apply(.insertMarkdown(snippet))
+        withAnimation(.easeOut(duration: 0.14)) {
+            formattingController.dismissPicker()
         }
-        toastWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6, execute: work)
+    }
+}
+
+private struct HighlightColorSwatchButton: View {
+    let color: NoteHighlightColor
+    let isSelected: Bool
+    let isPreferred: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                ZStack {
+                    Circle()
+                        .fill(color.swatchColor)
+                        .frame(width: 16, height: 16)
+                        .shadow(color: color.swatchColor.opacity(0.32), radius: isHovered ? 3 : 1, y: 1)
+
+                    if isSelected {
+                        Circle()
+                            .strokeBorder(Color.primary.opacity(0.55), lineWidth: 1.4)
+                            .frame(width: 20, height: 20)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(color == .yellow ? Color(red: 0.42, green: 0.28, blue: 0.0) : .white)
+                    } else if isPreferred {
+                        Circle()
+                            .strokeBorder(color.swatchColor.opacity(0.75), lineWidth: 1.2)
+                            .frame(width: 20, height: 20)
+                    }
+                }
+                .frame(width: 21, height: 21)
+                .scaleEffect(isHovered ? 1.10 : 1.0)
+                .animation(.easeOut(duration: 0.12), value: isHovered)
+
+                Text(color.title)
+                    .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundColor(isSelected ? .primary : .secondary)
+                    .lineLimit(1)
+            }
+            .frame(width: 34, height: 38)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isHovered ? color.swatchColor.opacity(0.14) : (isSelected ? color.swatchColor.opacity(0.10) : Color.clear))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct ClearHighlightSwatchButton: View {
+    let isEnabled: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                ZStack {
+                    Circle()
+                        .strokeBorder(Color.secondary.opacity(isEnabled ? 0.55 : 0.28), lineWidth: 1.1)
+                        .frame(width: 16, height: 16)
+                    Rectangle()
+                        .fill(Color.red.opacity(isEnabled ? 0.72 : 0.35))
+                        .frame(width: 12, height: 1.2)
+                        .rotationEffect(.degrees(-45))
+                }
+                .frame(width: 21, height: 21)
+
+                Text("无色")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(isEnabled ? .secondary : .secondary.opacity(0.45))
+                    .lineLimit(1)
+            }
+            .frame(width: 32, height: 38)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isHovered && isEnabled ? Color.primary.opacity(0.08) : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .onHover { isHovered = $0 }
+        .help("取消高亮")
+    }
+}
+
+private struct ParagraphHeadingPill: View {
+    let title: String
+    let fontSize: CGFloat
+    let isSelected: Bool
+    let accentColor: Color
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: fontSize, weight: isSelected ? .bold : .semibold, design: .rounded))
+                .foregroundColor(isSelected ? .white : (isHovered ? .primary : .secondary))
+                .frame(minWidth: 46, maxWidth: .infinity)
+                .frame(height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .fill(isSelected ? accentColor : (isHovered ? Color.primary.opacity(0.08) : Color.primary.opacity(0.045)))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(helpText)
+    }
+}
+
+private struct ParagraphBlockChipButton: View {
+    let symbol: String
+    let label: String
+    let isActive: Bool
+    let accentColor: Color
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10.5, weight: isActive ? .bold : .medium))
+                Text(label)
+                    .font(.system(size: 9.5, weight: isActive ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundColor(isActive ? accentColor : (isHovered ? .primary : .secondary))
+            .frame(width: 44, height: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isActive ? accentColor.opacity(0.18) : (isHovered ? Color.primary.opacity(0.08) : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(isActive ? accentColor.opacity(0.40) : Color.clear, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(helpText)
+    }
+}
+
+private struct NoteParagraphStyleButton: View {
+    let headingLevel: Int
+    let blockKind: NoteBlockKind
+    let isInlineCode: Bool
+    let isPaletteOpen: Bool
+    let accentColor: Color
+    var width: CGFloat = 23
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var isHighlighted: Bool {
+        headingLevel > 0 || blockKind != .none || isInlineCode || isPaletteOpen
+    }
+
+    private var activeSymbolName: String {
+        switch blockKind {
+        case .checkbox:
+            return "checklist"
+        case .bullet:
+            return "list.bullet"
+        case .quote:
+            return "quote.opening"
+        case .none:
+            return isInlineCode ? "chevron.left.forwardslash.chevron.right" : "text.badge.plus"
+        }
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if headingLevel > 0 {
+                    Text("H\(headingLevel)")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                } else {
+                    Image(systemName: activeSymbolName)
+                        .font(.system(size: 10.5, weight: isHighlighted ? .bold : .medium))
+                }
+            }
+            .foregroundColor(isHighlighted ? accentColor : (isHovered ? .primary : .secondary))
+            .frame(width: width + 2, height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .fill(isHighlighted ? accentColor.opacity(0.20) : (isHovered ? Color.primary.opacity(0.08) : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .strokeBorder(isHighlighted ? accentColor.opacity(0.42) : Color.clear, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("标题与段落排版（正文 / H1-H3 / 待办 / 列表 / 引用 / 代码 / 分割线）")
     }
 }
 
@@ -1047,46 +1512,74 @@ private struct NoteFormatToggleButton: View {
 }
 
 private struct NoteHighlightToggleButton: View {
-    let isActive: Bool
+    let activeColor: NoteHighlightColor?
+    let preferredColor: NoteHighlightColor
+    let isPaletteOpen: Bool
     var width: CGFloat = 23
-    let action: () -> Void
+    let onQuickToggle: () -> Void
+    let onTogglePalette: () -> Void
 
     @State private var isHovered = false
+    @State private var isPickerHovered = false
 
-    private let yellowAccent = Color(red: 0.96, green: 0.76, blue: 0.12)
-    private let activeInk = Color(red: 0.48, green: 0.34, blue: 0.0)
+    private var isActive: Bool {
+        activeColor != nil
+    }
+
+    private var displayedColor: NoteHighlightColor {
+        activeColor ?? preferredColor
+    }
 
     var body: some View {
-        Button {
-            action()
-        } label: {
-            VStack(spacing: 1.5) {
-                Image(systemName: "highlighter")
-                    .font(.system(size: 10, weight: .semibold))
-                Capsule()
-                    .fill(yellowAccent)
-                    .frame(width: 11, height: 2.2)
-                    .opacity(isActive ? 0.95 : 0.85)
+        HStack(spacing: 0) {
+            Button(action: onQuickToggle) {
+                VStack(spacing: 1.5) {
+                    Image(systemName: "highlighter")
+                        .font(.system(size: 10, weight: .semibold))
+                    Capsule()
+                        .fill(displayedColor.swatchColor)
+                        .frame(width: 11, height: 2.2)
+                        .opacity(isActive ? 0.98 : 0.88)
+                }
+                .foregroundColor(isActive ? displayedColor.activeForeground : (isHovered ? .primary : .secondary))
+                .frame(width: width + 1, height: 22)
+                .contentShape(Rectangle())
             }
-            .foregroundColor(isActive ? activeInk : (isHovered ? .primary : .secondary))
-            .frame(width: width + 2, height: 22)
-            .background(
-                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                    .fill(
-                        isActive
-                            ? Color(red: 1.0, green: 0.86, blue: 0.22).opacity(0.78)
-                            : (isHovered ? yellowAccent.opacity(0.16) : Color.clear)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                    .strokeBorder(isActive ? yellowAccent.opacity(0.75) : Color.clear, lineWidth: 0.75)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+            .buttonStyle(.plain)
+            .onHover { isHovered = $0 }
+            .help("高亮：\(displayedColor.title) (⇧⌘H)")
+
+            Rectangle()
+                .fill(isActive || isPaletteOpen ? displayedColor.swatchColor.opacity(0.45) : Color.primary.opacity(isHovered || isPickerHovered ? 0.16 : 0.08))
+                .frame(width: 0.75, height: 11)
+
+            Button(action: onTogglePalette) {
+                Image(systemName: isPaletteOpen ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 6.5, weight: .bold))
+                    .foregroundColor(isActive || isPaletteOpen ? displayedColor.activeForeground : (isPickerHovered ? .primary : .secondary.opacity(0.85)))
+                    .frame(width: 13, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { isPickerHovered = $0 }
+            .help("切换高亮颜色")
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help("文字标黄高亮 (⇧⌘H)")
+        .background(
+            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                .fill(
+                    isActive
+                        ? displayedColor.activeButtonFill
+                        : ((isHovered || isPickerHovered || isPaletteOpen) ? displayedColor.swatchColor.opacity(0.16) : Color.clear)
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                .strokeBorder(
+                    (isActive || isPaletteOpen) ? displayedColor.swatchColor.opacity(0.72) : Color.clear,
+                    lineWidth: 0.75
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
     }
 }
 

@@ -16,6 +16,7 @@ final class QuickNotesStore: ObservableObject {
     private var copiedToastWork: DispatchWorkItem?
     private var pendingSaveWork: DispatchWorkItem?
     private var hasPendingSave = false
+    private var editorFlushHandlers: [UUID: () -> Void] = [:]
     private let ioQueue = DispatchQueue(label: "piko.notes.io", qos: .utility)
     private let notesFileURL: URL
     private let imagesDirectory: URL
@@ -273,20 +274,38 @@ final class QuickNotesStore: ObservableObject {
         return (downscaled, nil, rep.cgImage)
     }
 
+    func registerEditorFlushHandler(id: UUID, handler: @escaping () -> Void) {
+        editorFlushHandlers[id] = handler
+    }
+
+    func unregisterEditorFlushHandler(id: UUID) {
+        editorFlushHandlers.removeValue(forKey: id)
+    }
+
+    func flushActiveEditors() {
+        for handler in Array(editorFlushHandlers.values) {
+            handler()
+        }
+    }
+
     func copyNote(_ note: QuickNoteItem) {
-        let text = note.fullCopyableText
+        flushActiveEditors()
+        let latest = notes.first(where: { $0.id == note.id }) ?? note
+        let text = latest.fullCopyableText
         guard !text.isEmpty else { return }
-        writeToPasteboardAndToast(text, noteId: note.id)
+        writeToPasteboardAndToast(text, noteId: latest.id)
     }
 
     func copyNoteAsMarkdown(_ note: QuickNoteItem) {
+        flushActiveEditors()
+        let latest = notes.first(where: { $0.id == note.id }) ?? note
         let bodyMd = NoteMarkdownConverter.markdownSource(
-            for: note,
+            for: latest,
             imageURLResolver: { [weak self] name in
                 self?.imageURL(for: name)
             }
         ).trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedTitle = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTitle = latest.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let combined: String
         if trimmedTitle.isEmpty {
             combined = bodyMd
@@ -296,10 +315,11 @@ final class QuickNotesStore: ObservableObject {
             combined = "# \(trimmedTitle)\n\n\(bodyMd)"
         }
         guard !combined.isEmpty else { return }
-        writeToPasteboardAndToast(combined, noteId: note.id)
+        writeToPasteboardAndToast(combined, noteId: latest.id)
     }
 
     func flushPendingSave() {
+        flushActiveEditors()
         guard hasPendingSave else { return }
         pendingSaveWork?.cancel()
         pendingSaveWork = nil

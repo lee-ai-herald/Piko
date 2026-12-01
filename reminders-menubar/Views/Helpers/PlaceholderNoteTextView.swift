@@ -106,24 +106,37 @@ final class NoteImageTextAttachment: NSTextAttachment {
 
 // MARK: - Rich Text Formatting Model & Controller
 
+enum NoteBlockKind: Equatable {
+    case none
+    case checkbox
+    case bullet
+    case quote
+}
+
 struct NoteFormatState: Equatable {
     var isBold = false
     var isItalic = false
-    var isHighlighted = false
+    var highlightColor: NoteHighlightColor? = nil
     var isUnderlined = false
     var isStrikethrough = false
     var isInlineCode = false
     var headingLevel = 0 // 0 = body, 1 = H1, 2 = H2, 3 = H3
+    var blockKind: NoteBlockKind = .none
+
+    var isHighlighted: Bool {
+        highlightColor != nil
+    }
 
     var hasAnyStyle: Bool {
-        isBold || isItalic || isHighlighted || isUnderlined || isStrikethrough || isInlineCode || headingLevel > 0
+        isBold || isItalic || isHighlighted || isUnderlined || isStrikethrough || isInlineCode || headingLevel > 0 || blockKind != .none
     }
 }
 
 enum NoteFormatAction {
     case toggleBold
     case toggleItalic
-    case toggleHighlight
+    case toggleHighlight(NoteHighlightColor?)
+    case removeHighlight
     case toggleUnderline
     case toggleStrikethrough
     case clearFormatting
@@ -131,15 +144,199 @@ enum NoteFormatAction {
     case insertImage(NSImage, Data?)
 }
 
+enum NoteFormatPicker: Equatable {
+    case highlight
+    case paragraph
+}
+
 @MainActor
 final class NoteFormattingController: ObservableObject {
     @Published var activeFormat = NoteFormatState()
+    @Published var selectedText: String = ""
+    @Published var bodyCharacterCount: Int = 0
+    @Published var activePicker: NoteFormatPicker? {
+        didSet {
+            if oldValue != activePicker {
+                textView?.refreshCursorForOverlayChange()
+            }
+        }
+    }
+
     fileprivate weak var textView: PlaceholderNSTextView?
+    fileprivate weak var activeOverlayView: NSView?
+    fileprivate var flushPendingSyncHandler: (() -> Void)?
+
+    fileprivate func activeOverlayWindowRect() -> NSRect? {
+        guard activePicker != nil,
+              let overlay = activeOverlayView,
+              overlay.window != nil,
+              !overlay.isHiddenOrHasHiddenAncestor,
+              overlay.bounds.width > 1,
+              overlay.bounds.height > 1 else {
+            return nil
+        }
+        return overlay.convert(overlay.bounds, to: nil)
+    }
+
+    fileprivate func registerOverlayView(_ view: NSView) {
+        activeOverlayView = view
+        textView?.refreshCursorForOverlayChange()
+    }
+
+    fileprivate func unregisterOverlayView(_ view: NSView) {
+        if activeOverlayView === view {
+            activeOverlayView = nil
+            textView?.refreshCursorForOverlayChange()
+        }
+    }
+
+    fileprivate func notifyOverlayGeometryChanged(for view: NSView) {
+        guard activeOverlayView === view else { return }
+        textView?.refreshCursorForOverlayChange()
+    }
+
+    private func ensureEditorFocused() {
+        guard let textView, let win = textView.window else { return }
+        if !win.styleMask.contains(.nonactivatingPanel), !NSApp.isActive {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        if !win.isKeyWindow {
+            win.makeKey()
+        }
+        if win.firstResponder !== textView {
+            win.makeFirstResponder(textView)
+        }
+    }
 
     func apply(_ action: NoteFormatAction) {
         guard let textView else { return }
-        textView.window?.makeFirstResponder(textView)
+        ensureEditorFocused()
         textView.applyFormatAction(action)
+    }
+
+    func togglePicker(_ picker: NoteFormatPicker) {
+        if activePicker == picker {
+            activePicker = nil
+        } else {
+            ensureEditorFocused()
+            activePicker = picker
+        }
+    }
+
+    func dismissPicker() {
+        if activePicker != nil {
+            activePicker = nil
+        }
+    }
+
+    func flushPendingSync() {
+        flushPendingSyncHandler?()
+    }
+}
+
+/// Transparent AppKit cursor/tracking shield placed behind SwiftUI floating overlays that sit
+/// above `PlaceholderNoteTextView`. Returns `nil` from `hitTest(_:)` so SwiftUI buttons receive
+/// clicks natively, while reporting its exact window-space rect to `NoteFormattingController` and
+/// maintaining `.arrow` cursor tracking so `NSTextView`'s I-beam never bleeds through.
+struct FloatingOverlayCursorShieldView: NSViewRepresentable {
+    let controller: NoteFormattingController
+
+    func makeNSView(context: Context) -> FloatingOverlayCursorShieldNSView {
+        let view = FloatingOverlayCursorShieldNSView()
+        view.controller = controller
+        return view
+    }
+
+    func updateNSView(_ nsView: FloatingOverlayCursorShieldNSView, context: Context) {
+        nsView.controller = controller
+        nsView.syncRegistration()
+    }
+
+    static func dismantleNSView(_ nsView: FloatingOverlayCursorShieldNSView, coordinator: ()) {
+        nsView.unregister()
+    }
+}
+
+final class FloatingOverlayCursorShieldNSView: NSView {
+    weak var controller: NoteFormattingController?
+    private var trackingArea: NSTrackingArea?
+    private var lastReportedWindowRect: NSRect = .zero
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // Let SwiftUI controls above handle clicks natively; click-through on empty card padding
+        // is absorbed by `PlaceholderNSTextView` using `activeOverlayWindowRect()`.
+        nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            syncRegistration()
+        } else {
+            unregister()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        guard window != nil else { return }
+        let currentRect = convert(bounds, to: nil)
+        if !currentRect.equalTo(lastReportedWindowRect) {
+            lastReportedWindowRect = currentRect
+            controller?.notifyOverlayGeometryChanged(for: self)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard isActiveOverlay else { return }
+        addCursorRect(bounds, cursor: .arrow)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        guard isActiveOverlay else { return }
+        NSCursor.arrow.set()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isActiveOverlay else { return }
+        NSCursor.arrow.set()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard isActiveOverlay else { return }
+        NSCursor.arrow.set()
+    }
+
+    private var isActiveOverlay: Bool {
+        guard let controller else { return false }
+        return controller.activePicker != nil && controller.activeOverlayView === self
+    }
+
+    func syncRegistration() {
+        guard window != nil else { return }
+        controller?.registerOverlayView(self)
+        lastReportedWindowRect = convert(bounds, to: nil)
+    }
+
+    func unregister() {
+        lastReportedWindowRect = .zero
+        controller?.unregisterOverlayView(self)
     }
 }
 
@@ -179,7 +376,7 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
     /// Callback `(selectedText, splitByLine)` triggered from right-click context menu on selected text.
     var onSendSelectionToBoard: ((String, Bool) -> Void)? = nil
 
-    static let highlightYellowColor = NSColor(srgbRed: 1.0, green: 0.84, blue: 0.16, alpha: 0.46)
+    static let highlightYellowColor = NoteHighlightColor.yellow.nsColor
     static let inlineCodeBackgroundColor = NSColor.labelColor.withAlphaComponent(0.085)
     static let chineseItalicObliqueness: CGFloat = 0.22
 
@@ -227,7 +424,13 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
         textView.imageURLResolver = imageURLResolver
         textView.onTypingFormatChanged = { [weak coordinator = context.coordinator, weak textView] in
             guard let textView else { return }
-            coordinator?.syncFormatState(from: textView)
+            coordinator?.syncFormatState(from: textView, deferPublish: false)
+        }
+        textView.onEditorInteraction = { [weak controller = formattingController] in
+            controller?.dismissPicker()
+        }
+        textView.activeOverlayWindowRectProvider = { [weak controller = formattingController] in
+            controller?.activeOverlayWindowRect()
         }
 
         if isRichTextEnabled, let rtf = initialRTFData,
@@ -245,10 +448,31 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
         }
         context.coordinator.lastSyncedPlainText = text
         context.coordinator.lastSyncedRevision = noteRevision
+        context.coordinator.lastBaseConfig = Coordinator.BaseConfig(
+            fontSize: fontSize,
+            lineSpacing: lineSpacing,
+            horizontalInset: horizontalInset,
+            verticalInset: verticalInset,
+            placeholder: placeholder
+        )
 
         textView.typingAttributes = Self.baseAttributes(fontSize: fontSize, lineSpacing: lineSpacing)
-        formattingController?.textView = textView
-        context.coordinator.syncFormatState(from: textView)
+        if let controller = formattingController {
+            controller.textView = textView
+            let flushClosure: () -> Void = { [weak coordinator = context.coordinator, weak textView] in
+                guard let textView else { return }
+                coordinator?.flushPendingRichSync(from: textView)
+            }
+            controller.flushPendingSyncHandler = flushClosure
+            if isRichTextEnabled {
+                QuickNotesStore.shared.registerEditorFlushHandler(id: editorId, handler: flushClosure)
+            }
+            let initialCount = text.count
+            DispatchQueue.main.async {
+                controller.bodyCharacterCount = initialCount
+            }
+        }
+        context.coordinator.syncFormatState(from: textView, deferPublish: true)
 
         scrollView.documentView = textView
         scrollView.isHidden = !isActive
@@ -258,13 +482,20 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
 
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
         guard let textView = scrollView.documentView as? PlaceholderNSTextView else { return }
+        coordinator.flushPendingRichSync(from: textView, deferStoreUpdate: true)
+        if coordinator.parent.isRichTextEnabled {
+            QuickNotesStore.shared.unregisterEditorFlushHandler(id: coordinator.parent.editorId)
+        }
         textView.delegate = nil
         textView.onTypingFormatChanged = nil
+        textView.onEditorInteraction = nil
+        textView.activeOverlayWindowRectProvider = nil
         textView.onSendSelectionToBoard = nil
         textView.onStoreImage = nil
         textView.imageURLResolver = nil
         if coordinator.parent.formattingController?.textView === textView {
             coordinator.parent.formattingController?.textView = nil
+            coordinator.parent.formattingController?.flushPendingSyncHandler = nil
         }
     }
 
@@ -274,8 +505,11 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
 
         let shouldBeHidden = !isActive
         if scrollView.isHidden != shouldBeHidden || textView.isTabActive != isActive {
-            if !isActive, textView.window?.firstResponder === textView {
-                textView.window?.makeFirstResponder(nil)
+            if !isActive {
+                context.coordinator.flushPendingRichSync(from: textView, deferStoreUpdate: true)
+                if textView.window?.firstResponder === textView {
+                    textView.window?.makeFirstResponder(nil)
+                }
             }
             scrollView.isHidden = shouldBeHidden
             textView.isTabActive = isActive
@@ -287,14 +521,39 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
         textView.baseLineSpacing = lineSpacing
         textView.isLiveMarkdownEnabled = isRichTextEnabled && isLiveMarkdownEnabled
         textView.allowImageAttachments = isRichTextEnabled && allowImageAttachments
-        applyBaseConfiguration(to: textView)
+
+        let currentConfig = Coordinator.BaseConfig(
+            fontSize: fontSize,
+            lineSpacing: lineSpacing,
+            horizontalInset: horizontalInset,
+            verticalInset: verticalInset,
+            placeholder: placeholder
+        )
+        if context.coordinator.lastBaseConfig != currentConfig {
+            context.coordinator.lastBaseConfig = currentConfig
+            applyBaseConfiguration(to: textView)
+        }
+
         textView.onSendSelectionToBoard = onSendSelectionToBoard
         textView.onStoreImage = onStoreImage
         textView.imageURLResolver = imageURLResolver
-        formattingController?.textView = textView
+        textView.onEditorInteraction = { [weak controller = formattingController] in
+            controller?.dismissPicker()
+        }
+        textView.activeOverlayWindowRectProvider = { [weak controller = formattingController] in
+            controller?.activeOverlayWindowRect()
+        }
+        if let controller = formattingController {
+            controller.textView = textView
+            controller.flushPendingSyncHandler = { [weak coordinator = context.coordinator, weak textView] in
+                guard let textView else { return }
+                coordinator?.flushPendingRichSync(from: textView)
+            }
+        }
 
         // Never overwrite while user is composing with IME (e.g. Chinese Pinyin)
-        guard !textView.hasMarkedText() else { return }
+        // or while this editor still holds uncommitted debounced local edits.
+        guard !textView.hasMarkedText(), !context.coordinator.hasPendingRichSync else { return }
 
         if isRichTextEnabled {
             if lastEditOriginId == editorId {
@@ -338,7 +597,13 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
             if !clamped.isEmpty {
                 textView.selectedRanges = clamped
             }
-            context.coordinator.syncFormatState(from: textView)
+            if let controller = formattingController {
+                let updatedCount = text.count
+                DispatchQueue.main.async {
+                    controller.bodyCharacterCount = updatedCount
+                }
+            }
+            context.coordinator.syncFormatState(from: textView, deferPublish: true)
             textView.needsDisplay = true
         } else if textView.string != text {
             let savedSelection = textView.selectedRanges
@@ -554,7 +819,7 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
         decoded.enumerateAttributes(in: fullRange, options: []) { attrs, range, _ in
             let summary = (attrs[.font] as? NSFont).map(fontSummary(for:))
             let bgColor = attrs[.backgroundColor] as? NSColor
-            let isYellow = NoteMarkdownConverter.isYellowHighlightColor(bgColor)
+            let highlightColor = NoteMarkdownConverter.highlightColor(for: bgColor)
             let isInlineCode = (summary?.isMono ?? false) || NoteMarkdownConverter.isInlineCodeBackgroundColor(bgColor)
             let isBold = summary?.isBold ?? false
             let obliq = (attrs[.obliqueness] as? NSNumber)?.doubleValue ?? 0
@@ -653,8 +918,8 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
                     if isItalic {
                         normalizedAttrs[.obliqueness] = NSNumber(value: Double(chineseItalicObliqueness))
                     }
-                    if isYellow {
-                        normalizedAttrs[.backgroundColor] = highlightYellowColor
+                    if let highlightColor {
+                        normalizedAttrs[.backgroundColor] = highlightColor.nsColor
                     }
                 }
 
@@ -717,10 +982,21 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
+        struct BaseConfig: Equatable {
+            let fontSize: CGFloat
+            let lineSpacing: CGFloat
+            let horizontalInset: CGFloat
+            let verticalInset: CGFloat
+            let placeholder: String
+        }
+
         var parent: PlaceholderNoteTextView
         var lastSyncedPlainText = ""
         var lastSyncedRevision = 0
+        var lastBaseConfig: BaseConfig?
         private var lastReportedSelection = ""
+        private var pendingRichSyncWork: DispatchWorkItem?
+        fileprivate var hasPendingRichSync = false
 
         init(_ parent: PlaceholderNoteTextView) {
             self.parent = parent
@@ -731,20 +1007,69 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
             textView.needsDisplay = true
             guard !textView.hasMarkedText(), !textView.isSuppressingNestedTextDidChange else { return }
             textView.processLiveMarkdownIfNeeded()
-            syncRichTextAndFormat(from: textView)
+
+            if let controller = parent.formattingController {
+                let liveCount: Int
+                if let storage = textView.textStorage, storage.containsAttachments {
+                    liveCount = textView.string.replacingOccurrences(of: "\u{FFFC}", with: "").count
+                } else {
+                    liveCount = textView.string.count
+                }
+                if controller.bodyCharacterCount != liveCount {
+                    controller.bodyCharacterCount = liveCount
+                }
+            }
+
+            if parent.isRichTextEnabled {
+                scheduleRichSync(from: textView)
+            } else {
+                let plain = textView.string
+                lastSyncedPlainText = plain
+                if parent.text != plain {
+                    parent.text = plain
+                }
+            }
+            syncFormatState(from: textView, deferPublish: false)
             reportSelection(for: textView)
+        }
+
+        func textDidEndEditing(_ notification: Notification) {
+            guard let textView = notification.object as? PlaceholderNSTextView else { return }
+            parent.formattingController?.dismissPicker()
+            flushPendingRichSync(from: textView)
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView = notification.object as? PlaceholderNSTextView else { return }
             reportSelection(for: textView)
-            syncFormatState(from: textView)
+            syncFormatState(from: textView, deferPublish: false)
         }
 
-        func syncRichTextAndFormat(from textView: PlaceholderNSTextView) {
-            if parent.isRichTextEnabled {
-                let exported = textView.exportRichContent()
-                lastSyncedPlainText = exported.plainText
+        private func scheduleRichSync(from textView: PlaceholderNSTextView) {
+            hasPendingRichSync = true
+            pendingRichSyncWork?.cancel()
+            let work = DispatchWorkItem { [weak self, weak textView] in
+                guard let self, let textView else { return }
+                self.pendingRichSyncWork = nil
+                self.performRichSyncNow(from: textView)
+            }
+            pendingRichSyncWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+        }
+
+        func flushPendingRichSync(from textView: PlaceholderNSTextView, deferStoreUpdate: Bool = false) {
+            pendingRichSyncWork?.cancel()
+            pendingRichSyncWork = nil
+            guard hasPendingRichSync else { return }
+            performRichSyncNow(from: textView, deferStoreUpdate: deferStoreUpdate)
+        }
+
+        private func performRichSyncNow(from textView: PlaceholderNSTextView, deferStoreUpdate: Bool = false) {
+            hasPendingRichSync = false
+            guard parent.isRichTextEnabled else { return }
+            let exported = textView.exportRichContent()
+            lastSyncedPlainText = exported.plainText
+            let commitUpdate: () -> Void = { [parent = self.parent] in
                 if parent.text != exported.plainText {
                     parent.text = exported.plainText
                 }
@@ -753,31 +1078,38 @@ struct PlaceholderNoteTextView: NSViewRepresentable {
                 } else {
                     parent.onRichTextChanged?(exported.plainText, exported.rtfData)
                 }
-            } else {
-                let plain = textView.string
-                lastSyncedPlainText = plain
-                if parent.text != plain {
-                    parent.text = plain
-                }
             }
-            syncFormatState(from: textView)
+            if deferStoreUpdate {
+                DispatchQueue.main.async(execute: commitUpdate)
+            } else {
+                commitUpdate()
+            }
         }
 
-        func syncFormatState(from textView: PlaceholderNSTextView) {
+        @MainActor
+        func syncFormatState(from textView: PlaceholderNSTextView, deferPublish: Bool = false) {
             guard let controller = parent.formattingController else { return }
             let state = textView.currentFormatState()
-            Task { @MainActor in
-                if controller.activeFormat != state {
-                    controller.activeFormat = state
+            if deferPublish {
+                DispatchQueue.main.async {
+                    if controller.activeFormat != state {
+                        controller.activeFormat = state
+                    }
                 }
+            } else if controller.activeFormat != state {
+                controller.activeFormat = state
             }
         }
 
+        @MainActor
         private func reportSelection(for textView: NSTextView) {
-            guard let onSelectionChanged = parent.onSelectionChanged else { return }
             let selected = textView.currentSelectedSubstring
-            if selected != lastReportedSelection {
-                lastReportedSelection = selected
+            guard selected != lastReportedSelection else { return }
+            lastReportedSelection = selected
+            if let controller = parent.formattingController, controller.selectedText != selected {
+                controller.selectedText = selected
+            }
+            if let onSelectionChanged = parent.onSelectionChanged {
                 DispatchQueue.main.async {
                     onSelectionChanged(selected)
                 }
@@ -803,6 +1135,14 @@ private extension NSTextView {
 /// images smoothly whenever the editor width changes.
 private final class AutoSizingNoteScrollView: NSScrollView {
     private var lastViewportWidth: CGFloat = 0
+
+    override func scrollWheel(with event: NSEvent) {
+        if let textView = documentView as? PlaceholderNSTextView,
+           textView.isWindowPointOverFloatingOverlay(event.locationInWindow) {
+            return
+        }
+        super.scrollWheel(with: event)
+    }
 
     override func layout() {
         super.layout()
@@ -846,8 +1186,12 @@ final class PlaceholderNSTextView: NSTextView {
     var onStoreImage: ((NSImage, Data?) -> (fileName: String, image: NSImage)?)?
     var imageURLResolver: ((String) -> URL?)?
     var onTypingFormatChanged: (() -> Void)?
+    var onEditorInteraction: (() -> Void)?
+    var activeOverlayWindowRectProvider: (() -> NSRect?)?
 
     private var contextMenuImageAttachment: (attachment: NoteImageTextAttachment, charIndex: Int)?
+    private var hoverTrackingArea: NSTrackingArea?
+    private var isShowingCustomHoverCursor = false
     private static let maxPastedImageBytes = 32 * 1024 * 1024
 
     private enum InlineRule {
@@ -874,14 +1218,131 @@ final class PlaceholderNSTextView: NSTextView {
 
     private static let numberedListRegex = try? NSRegularExpression(pattern: #"^(\d+)\.\s+"#)
 
+    func isWindowPointOverFloatingOverlay(_ windowPoint: NSPoint) -> Bool {
+        guard let overlayRect = activeOverlayWindowRectProvider?(), !overlayRect.isEmpty else {
+            return false
+        }
+        return overlayRect.contains(windowPoint)
+    }
+
+    func refreshCursorForOverlayChange() {
+        guard let win = window else { return }
+        win.invalidateCursorRects(for: self)
+        guard win.isVisible, isTabActive, !isHiddenOrHasHiddenAncestor else { return }
+        let mouseInWindow = win.mouseLocationOutsideOfEventStream
+        if isWindowPointOverFloatingOverlay(mouseInWindow) {
+            isShowingCustomHoverCursor = true
+            NSCursor.arrow.set()
+            return
+        }
+        let pointInSelf = convert(mouseInWindow, from: nil)
+        if visibleRect.contains(pointInSelf) {
+            if isRichText, isPointOverCheckboxGlyph(pointInSelf) {
+                isShowingCustomHoverCursor = true
+                NSCursor.pointingHand.set()
+            } else {
+                isShowingCustomHoverCursor = false
+                NSCursor.iBeam.set()
+            }
+        }
+    }
+
     override func resetCursorRects() {
         guard isTabActive, !isHiddenOrHasHiddenAncestor else { return }
+        if let overlayWinRect = activeOverlayWindowRectProvider?(), !overlayWinRect.isEmpty {
+            let overlayLocal = convert(overlayWinRect, from: nil)
+            let hole = overlayLocal.intersection(visibleRect)
+            if !hole.isEmpty {
+                // Split `visibleRect \ hole` into non-overlapping strips so `.iBeam` never
+                // overlaps or fights with the floating picker card's `.arrow` cursor.
+                if hole.minY > visibleRect.minY {
+                    addCursorRect(
+                        NSRect(x: visibleRect.minX, y: visibleRect.minY, width: visibleRect.width, height: hole.minY - visibleRect.minY),
+                        cursor: .iBeam
+                    )
+                }
+                if hole.maxY < visibleRect.maxY {
+                    addCursorRect(
+                        NSRect(x: visibleRect.minX, y: hole.maxY, width: visibleRect.width, height: visibleRect.maxY - hole.maxY),
+                        cursor: .iBeam
+                    )
+                }
+                if hole.minX > visibleRect.minX {
+                    addCursorRect(
+                        NSRect(x: visibleRect.minX, y: hole.minY, width: hole.minX - visibleRect.minX, height: hole.height),
+                        cursor: .iBeam
+                    )
+                }
+                if hole.maxX < visibleRect.maxX {
+                    addCursorRect(
+                        NSRect(x: hole.maxX, y: hole.minY, width: visibleRect.maxX - hole.maxX, height: hole.height),
+                        cursor: .iBeam
+                    )
+                }
+                addCursorRect(hole, cursor: .arrow)
+                return
+            }
+        }
         super.resetCursorRects()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
     }
 
     override func cursorUpdate(with event: NSEvent) {
         guard isTabActive, !isHiddenOrHasHiddenAncestor else { return }
+        if isWindowPointOverFloatingOverlay(event.locationInWindow) {
+            isShowingCustomHoverCursor = true
+            NSCursor.arrow.set()
+            return
+        }
+        let pointInView = convert(event.locationInWindow, from: nil)
+        if isRichText, isPointOverCheckboxGlyph(pointInView) {
+            isShowingCustomHoverCursor = true
+            NSCursor.pointingHand.set()
+            return
+        }
+        isShowingCustomHoverCursor = false
         super.cursorUpdate(with: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard isTabActive, !isHiddenOrHasHiddenAncestor else { return }
+        if isWindowPointOverFloatingOverlay(event.locationInWindow) {
+            isShowingCustomHoverCursor = true
+            NSCursor.arrow.set()
+            return
+        }
+        let pointInView = convert(event.locationInWindow, from: nil)
+        if isRichText, isPointOverCheckboxGlyph(pointInView) {
+            isShowingCustomHoverCursor = true
+            NSCursor.pointingHand.set()
+            return
+        }
+        if isShowingCustomHoverCursor {
+            isShowingCustomHoverCursor = false
+            if visibleRect.contains(pointInView) {
+                NSCursor.iBeam.set()
+            }
+        }
+        super.mouseMoved(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isShowingCustomHoverCursor = false
+        super.mouseExited(with: event)
     }
 
     private var isApplyingAutoMarkdown = false
@@ -1095,7 +1556,7 @@ final class PlaceholderNSTextView: NSTextView {
                     isItalic: existingItalic
                 )
             case .highlight:
-                styledAttrs[.backgroundColor] = PlaceholderNoteTextView.highlightYellowColor
+                styledAttrs[.backgroundColor] = UserPreferences.shared.preferredNoteHighlightColor.nsColor
             case .strikethrough:
                 styledAttrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             case .inlineCode:
@@ -1131,7 +1592,25 @@ final class PlaceholderNSTextView: NSTextView {
 
     // MARK: - Clickable Checkboxes (`☐` <-> `☑`) Right Inside Editor!
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        isTabActive && !isHiddenOrHasHiddenAncestor
+    }
+
     override func mouseDown(with event: NSEvent) {
+        // Absorb clicks landing on non-button padding/dividers inside the floating picker card
+        // so they never fall through to move the text caret or dismiss the card unexpectedly.
+        if isWindowPointOverFloatingOverlay(event.locationInWindow) {
+            return
+        }
+        onEditorInteraction?()
+        if let win = window {
+            if !win.styleMask.contains(.nonactivatingPanel), !NSApp.isActive {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            if !win.isKeyWindow {
+                win.makeKey()
+            }
+        }
         if isRichText, allowImageAttachments, event.clickCount == 2,
            let hit = imageAttachment(at: event) {
             previewImageAttachment(hit.attachment)
@@ -1141,6 +1620,57 @@ final class PlaceholderNSTextView: NSTextView {
             return
         }
         super.mouseDown(with: event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if isWindowPointOverFloatingOverlay(event.locationInWindow) {
+            return
+        }
+        onEditorInteraction?()
+        super.rightMouseDown(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        onEditorInteraction?()
+        super.keyDown(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEditorInteraction?()
+    }
+
+    private func isPointOverCheckboxGlyph(_ pointInView: NSPoint) -> Bool {
+        guard let storage = textStorage,
+              let layoutManager = layoutManager,
+              let textContainer = textContainer,
+              storage.length >= 2 else {
+            return false
+        }
+        let pointInContainer = NSPoint(
+            x: pointInView.x - textContainerOrigin.x,
+            y: pointInView.y - textContainerOrigin.y
+        )
+        var fraction: CGFloat = 0
+        let charIndex = layoutManager.characterIndex(
+            for: pointInContainer,
+            in: textContainer,
+            fractionOfDistanceBetweenInsertionPoints: &fraction
+        )
+        guard charIndex < storage.length else { return false }
+        let nsStr = string as NSString
+        let lineRange = nsStr.lineRange(for: NSRange(location: charIndex, length: 0))
+        guard lineRange.length >= 2 else { return false }
+        let offsetInLine = charIndex - lineRange.location
+        guard offsetInLine <= 1 else { return false }
+        let prefix = nsStr.substring(with: NSRange(location: lineRange.location, length: 2))
+        guard prefix == "☐ " || prefix == "☑ " else { return false }
+        let glyphRange = layoutManager.glyphRange(
+            forCharacterRange: NSRange(location: lineRange.location, length: 1),
+            actualCharacterRange: nil
+        )
+        guard glyphRange.length > 0 else { return false }
+        let glyphRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+        return glyphRect.insetBy(dx: -5, dy: -3).contains(pointInContainer)
     }
 
     private func imageAttachment(at event: NSEvent) -> (attachment: NoteImageTextAttachment, charIndex: Int)? {
@@ -1362,7 +1892,29 @@ final class PlaceholderNSTextView: NSTextView {
         } else {
             attrs = typingAttributes
         }
-        return formatState(from: attrs)
+        var state = formatState(from: attrs)
+        state.blockKind = currentLineBlockKind(at: range.location)
+        return state
+    }
+
+    private func currentLineBlockKind(at location: Int) -> NoteBlockKind {
+        let nsStr = string as NSString
+        guard nsStr.length > 0 else { return .none }
+        let safeLoc = min(max(0, location), nsStr.length)
+        let lineRange = nsStr.lineRange(for: NSRange(location: safeLoc, length: 0))
+        let prefixLen = min(3, lineRange.length)
+        guard prefixLen >= 2 else { return .none }
+        let prefix = nsStr.substring(with: NSRange(location: lineRange.location, length: prefixLen))
+        if prefix.hasPrefix("☐ ") || prefix.hasPrefix("☑ ") {
+            return .checkbox
+        }
+        if prefix.hasPrefix("• ") {
+            return .bullet
+        }
+        if prefix.hasPrefix("▎ ") {
+            return .quote
+        }
+        return .none
     }
 
     private func formatState(from attrs: [NSAttributedString.Key: Any]) -> NoteFormatState {
@@ -1376,7 +1928,7 @@ final class PlaceholderNSTextView: NSTextView {
         let isItalic = traits.contains(.italicFontMask) || obliq > 0.05
         let isUnderlined = ((attrs[.underlineStyle] as? NSNumber)?.intValue ?? 0) != 0
         let isStrikethrough = ((attrs[.strikethroughStyle] as? NSNumber)?.intValue ?? 0) != 0
-        let isHighlighted = NoteMarkdownConverter.isYellowHighlightColor(bgColor)
+        let highlightColor = NoteMarkdownConverter.highlightColor(for: bgColor)
 
         let headingLevel: Int = {
             guard let pt = font?.pointSize else { return 0 }
@@ -1389,7 +1941,7 @@ final class PlaceholderNSTextView: NSTextView {
         return NoteFormatState(
             isBold: isBold && headingLevel == 0,
             isItalic: isItalic,
-            isHighlighted: isHighlighted,
+            highlightColor: highlightColor,
             isUnderlined: isUnderlined,
             isStrikethrough: isStrikethrough,
             isInlineCode: isInlineCode,
@@ -1413,6 +1965,10 @@ final class PlaceholderNSTextView: NSTextView {
         let range = selectedRange()
         if range.length == 0 {
             if case .clearFormatting = action {
+                let current = currentFormatState()
+                if current.headingLevel > 0 || current.blockKind != .none {
+                    applyWYSIWYGSnippet(.body)
+                }
                 typingAttributes = PlaceholderNoteTextView.baseAttributes(
                     fontSize: baseFontSize,
                     lineSpacing: baseLineSpacing
@@ -1459,11 +2015,21 @@ final class PlaceholderNSTextView: NSTextView {
                 } else {
                     attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
                 }
-            case .toggleHighlight:
-                if current.isHighlighted {
+            case .toggleHighlight(let requestedColor):
+                if let targetColor = requestedColor {
+                    if current.highlightColor == targetColor {
+                        attrs.removeValue(forKey: .backgroundColor)
+                    } else {
+                        attrs[.backgroundColor] = targetColor.nsColor
+                    }
+                } else if current.isHighlighted {
                     attrs.removeValue(forKey: .backgroundColor)
                 } else {
-                    attrs[.backgroundColor] = PlaceholderNoteTextView.highlightYellowColor
+                    attrs[.backgroundColor] = UserPreferences.shared.preferredNoteHighlightColor.nsColor
+                }
+            case .removeHighlight:
+                if current.isHighlighted {
+                    attrs.removeValue(forKey: .backgroundColor)
                 }
             case .clearFormatting, .insertMarkdown, .insertImage:
                 break
@@ -1477,13 +2043,42 @@ final class PlaceholderNSTextView: NSTextView {
         // Toggle across selected range (supports UndoManager)
         let current = currentFormatState()
         let enable: Bool
+        let resolvedHighlightTarget: NoteHighlightColor?
         switch action {
-        case .toggleBold: enable = !current.isBold
-        case .toggleItalic: enable = !current.isItalic
-        case .toggleUnderline: enable = !current.isUnderlined
-        case .toggleStrikethrough: enable = !current.isStrikethrough
-        case .toggleHighlight: enable = !current.isHighlighted
-        case .clearFormatting, .insertMarkdown, .insertImage: enable = false
+        case .toggleBold:
+            enable = !current.isBold
+            resolvedHighlightTarget = nil
+        case .toggleItalic:
+            enable = !current.isItalic
+            resolvedHighlightTarget = nil
+        case .toggleUnderline:
+            enable = !current.isUnderlined
+            resolvedHighlightTarget = nil
+        case .toggleStrikethrough:
+            enable = !current.isStrikethrough
+            resolvedHighlightTarget = nil
+        case .toggleHighlight(let requestedColor):
+            if let targetColor = requestedColor {
+                if current.highlightColor == targetColor {
+                    enable = false
+                    resolvedHighlightTarget = nil
+                } else {
+                    enable = true
+                    resolvedHighlightTarget = targetColor
+                }
+            } else if current.isHighlighted {
+                enable = false
+                resolvedHighlightTarget = nil
+            } else {
+                enable = true
+                resolvedHighlightTarget = UserPreferences.shared.preferredNoteHighlightColor
+            }
+        case .removeHighlight:
+            enable = false
+            resolvedHighlightTarget = nil
+        case .clearFormatting, .insertMarkdown, .insertImage:
+            enable = false
+            resolvedHighlightTarget = nil
         }
 
         guard shouldChangeText(in: range, replacementString: nil) else { return }
@@ -1538,15 +2133,21 @@ final class PlaceholderNSTextView: NSTextView {
             }
 
         case .toggleHighlight:
-            if enable {
-                storage.addAttribute(.backgroundColor, value: PlaceholderNoteTextView.highlightYellowColor, range: range)
+            if enable, let color = resolvedHighlightTarget {
+                storage.addAttribute(.backgroundColor, value: color.nsColor, range: range)
             } else {
-                storage.removeAttribute(.backgroundColor, range: range)
+                removeHighlightBackgrounds(in: range, from: storage)
             }
+
+        case .removeHighlight:
+            removeHighlightBackgrounds(in: range, from: storage)
 
         case .clearFormatting:
             let clean = PlaceholderNoteTextView.baseAttributes(fontSize: baseFontSize, lineSpacing: baseLineSpacing)
-            storage.setAttributes(clean, range: range)
+            storage.enumerateAttributes(in: range, options: []) { existing, subRange, _ in
+                guard existing[.attachment] == nil else { return }
+                storage.setAttributes(clean, range: subRange)
+            }
 
         case .insertMarkdown, .insertImage:
             break
@@ -1562,72 +2163,208 @@ final class PlaceholderNSTextView: NSTextView {
         onTypingFormatChanged?()
     }
 
+    private func removeHighlightBackgrounds(in range: NSRange, from storage: NSTextStorage) {
+        storage.enumerateAttribute(.backgroundColor, in: range, options: []) { value, subRange, _ in
+            if NoteMarkdownConverter.isHighlightColor(value as? NSColor) {
+                storage.removeAttribute(.backgroundColor, range: subRange)
+            }
+        }
+    }
+
     private func applyWYSIWYGSnippet(_ snippet: MarkdownSnippet) {
         guard let storage = textStorage else { return }
         let clean = PlaceholderNoteTextView.baseAttributes(fontSize: baseFontSize, lineSpacing: baseLineSpacing)
         let sel = selectedRange()
         let nsText = string as NSString
         let lineRange = nsText.lineRange(for: NSRange(location: sel.location, length: 0))
-        let lineContentLen = (nsText.substring(with: lineRange).trimmingCharacters(in: .newlines) as NSString).length
+        let rawLineStr = nsText.substring(with: lineRange)
+        let lineContentLen = (rawLineStr.trimmingCharacters(in: .newlines) as NSString).length
+        let lineContentStr = lineContentLen > 0
+            ? nsText.substring(with: NSRange(location: lineRange.location, length: lineContentLen))
+            : ""
 
         isApplyingAutoMarkdown = true
         defer { isApplyingAutoMarkdown = false }
 
+        func detectedBlockPrefixLength() -> (kind: String, length: Int)? {
+            if lineContentStr.hasPrefix("☐ ") || lineContentStr.hasPrefix("☑ ") {
+                return ("checkbox", ("☐ " as NSString).length)
+            }
+            if lineContentStr.hasPrefix("• ") {
+                return ("bullet", ("• " as NSString).length)
+            }
+            if lineContentStr.hasPrefix("▎ ") {
+                return ("quote", ("▎ " as NSString).length)
+            }
+            return nil
+        }
+
+        func buildStyledBody(
+            from bodyRange: NSRange,
+            baseAttrs: [NSAttributedString.Key: Any],
+            preserveInlineFontWeight: Bool
+        ) -> NSMutableAttributedString {
+            let result = NSMutableAttributedString()
+            guard bodyRange.length > 0 else { return result }
+            let isWasChecked = lineContentStr.hasPrefix("☑ ")
+            storage.enumerateAttributes(in: bodyRange, options: []) { existing, subRange, _ in
+                if existing[.attachment] != nil {
+                    result.append(storage.attributedSubstring(from: subRange))
+                    return
+                }
+                let text = nsText.substring(with: subRange)
+                var merged = baseAttrs
+                if preserveInlineFontWeight {
+                    let st = formatState(from: existing)
+                    if st.isInlineCode {
+                        merged = PlaceholderNoteTextView.inlineCodeAttributes(
+                            baseFontSize: baseFontSize,
+                            lineSpacing: baseLineSpacing
+                        )
+                        if let para = baseAttrs[.paragraphStyle] {
+                            merged[.paragraphStyle] = para
+                        }
+                    } else if st.isBold || st.isItalic {
+                        merged[.font] = PlaceholderNoteTextView.resolvedFont(
+                            size: baseFontSize,
+                            isBold: st.isBold,
+                            isItalic: st.isItalic
+                        )
+                        if st.isItalic {
+                            merged[.obliqueness] = NSNumber(value: Double(PlaceholderNoteTextView.chineseItalicObliqueness))
+                        }
+                    }
+                }
+                if let bg = existing[.backgroundColor] as? NSColor,
+                   NoteMarkdownConverter.isHighlightColor(bg) {
+                    merged[.backgroundColor] = bg
+                }
+                if let ul = existing[.underlineStyle] {
+                    merged[.underlineStyle] = ul
+                }
+                if let st = existing[.strikethroughStyle], !isWasChecked {
+                    merged[.strikethroughStyle] = st
+                }
+                result.append(NSAttributedString(string: text, attributes: merged))
+            }
+            return result
+        }
+
+        func applyLineTextStyle(
+            targetAttrs: [NSAttributedString.Key: Any],
+            stripBlockPrefix: Bool
+        ) {
+            let prefixLen = stripBlockPrefix ? (detectedBlockPrefixLength()?.length ?? 0) : 0
+            let targetRange = NSRange(location: lineRange.location, length: lineContentLen)
+            if lineContentLen > 0 {
+                let bodyLen = max(0, lineContentLen - prefixLen)
+                let bodyRange = NSRange(location: lineRange.location + prefixLen, length: bodyLen)
+                let replacement = buildStyledBody(
+                    from: bodyRange,
+                    baseAttrs: targetAttrs,
+                    preserveInlineFontWeight: false
+                )
+                guard shouldChangeText(in: targetRange, replacementString: replacement.string) else { return }
+                storage.replaceCharacters(in: targetRange, with: replacement)
+                didChangeText()
+                if prefixLen > 0 {
+                    let prefixEnd = lineRange.location + prefixLen
+                    let overlap = sel.location < prefixEnd
+                        ? max(0, min(NSMaxRange(sel), prefixEnd) - sel.location)
+                        : 0
+                    let nextLoc = max(lineRange.location, sel.location - prefixLen)
+                    let adjustedLen = max(0, sel.length - overlap)
+                    let maxLen = max(0, storage.length - nextLoc)
+                    setSelectedRange(NSRange(location: nextLoc, length: min(adjustedLen, maxLen)))
+                }
+            }
+            typingAttributes = targetAttrs
+            onTypingFormatChanged?()
+        }
+
+        func applyBlockPrefix(
+            prefix: NSAttributedString,
+            bodyAttrs: [NSAttributedString.Key: Any],
+            nextTypingAttrs: [NSAttributedString.Key: Any]
+        ) {
+            let replaceLen = detectedBlockPrefixLength()?.length ?? 0
+            let targetLineRange = NSRange(location: lineRange.location, length: lineContentLen)
+            let replacement = NSMutableAttributedString(attributedString: prefix)
+            let bodyLen = max(0, lineContentLen - replaceLen)
+            if bodyLen > 0 {
+                let bodyRange = NSRange(location: lineRange.location + replaceLen, length: bodyLen)
+                replacement.append(
+                    buildStyledBody(from: bodyRange, baseAttrs: bodyAttrs, preserveInlineFontWeight: true)
+                )
+            }
+            guard shouldChangeText(in: targetLineRange, replacementString: replacement.string) else { return }
+            storage.replaceCharacters(in: targetLineRange, with: replacement)
+            didChangeText()
+            let delta = prefix.length - replaceLen
+            let nextLoc = min(max(lineRange.location + prefix.length, sel.location + delta), storage.length)
+            let nextLen = min(sel.length, max(0, storage.length - nextLoc))
+            setSelectedRange(NSRange(location: nextLoc, length: nextLen))
+            typingAttributes = nextTypingAttrs
+            onTypingFormatChanged?()
+        }
+
         switch snippet {
+        case .body:
+            applyLineTextStyle(targetAttrs: clean, stripBlockPrefix: detectedBlockPrefixLength() != nil)
+
         case .heading1, .heading2, .heading3:
             let level = snippet == .heading1 ? 1 : (snippet == .heading2 ? 2 : 3)
+            if currentFormatState().headingLevel == level {
+                applyLineTextStyle(targetAttrs: clean, stripBlockPrefix: false)
+                return
+            }
             let hAttrs = PlaceholderNoteTextView.headingAttributes(
                 level: level,
                 baseFontSize: baseFontSize,
                 lineSpacing: baseLineSpacing
             )
-            if lineContentLen > 0 {
-                let targetRange = NSRange(location: lineRange.location, length: lineContentLen)
-                if shouldChangeText(in: targetRange, replacementString: nil) {
-                    storage.setAttributes(hAttrs, range: targetRange)
-                    didChangeText()
-                }
-            }
-            typingAttributes = hAttrs
-            onTypingFormatChanged?()
+            applyLineTextStyle(targetAttrs: hAttrs, stripBlockPrefix: detectedBlockPrefixLength() != nil)
 
         case .checkbox:
-            let prefix = makeCheckboxPrefix(isChecked: false)
-            let insertRange = NSRange(location: lineRange.location, length: 0)
-            if shouldChangeText(in: insertRange, replacementString: prefix.string) {
-                storage.insert(prefix, at: lineRange.location)
-                didChangeText()
-                setSelectedRange(NSRange(location: sel.location + prefix.length, length: sel.length))
-                typingAttributes = clean
-                onTypingFormatChanged?()
+            if let existing = detectedBlockPrefixLength(), existing.kind == "checkbox" {
+                applyLineTextStyle(targetAttrs: clean, stripBlockPrefix: true)
+                return
             }
+            var boxBodyAttrs = clean
+            boxBodyAttrs[.paragraphStyle] = checkboxParagraphStyle()
+            applyBlockPrefix(
+                prefix: makeCheckboxPrefix(isChecked: false),
+                bodyAttrs: boxBodyAttrs,
+                nextTypingAttrs: boxBodyAttrs
+            )
 
         case .bullet:
-            let prefix = makeBulletPrefix()
-            let insertRange = NSRange(location: lineRange.location, length: 0)
-            if shouldChangeText(in: insertRange, replacementString: prefix.string) {
-                storage.insert(prefix, at: lineRange.location)
-                didChangeText()
-                setSelectedRange(NSRange(location: sel.location + prefix.length, length: sel.length))
-                typingAttributes = clean
-                onTypingFormatChanged?()
+            if let existing = detectedBlockPrefixLength(), existing.kind == "bullet" {
+                applyLineTextStyle(targetAttrs: clean, stripBlockPrefix: true)
+                return
             }
+            let listPara = NSMutableParagraphStyle()
+            listPara.lineSpacing = baseLineSpacing
+            listPara.headIndent = 13
+            var listAttrs = clean
+            listAttrs[.paragraphStyle] = listPara
+            applyBlockPrefix(
+                prefix: makeBulletPrefix(),
+                bodyAttrs: listAttrs,
+                nextTypingAttrs: listAttrs
+            )
 
         case .quote:
-            let prefix = makeQuotePrefix()
-            let targetLineRange = NSRange(location: lineRange.location, length: lineContentLen)
+            if let existing = detectedBlockPrefixLength(), existing.kind == "quote" {
+                applyLineTextStyle(targetAttrs: clean, stripBlockPrefix: true)
+                return
+            }
             let qAttrs = PlaceholderNoteTextView.quoteAttributes(baseFontSize: baseFontSize, lineSpacing: baseLineSpacing)
-            let replacement = NSMutableAttributedString(attributedString: prefix)
-            if lineContentLen > 0 {
-                replacement.append(NSAttributedString(string: nsText.substring(with: targetLineRange), attributes: qAttrs))
-            }
-            if shouldChangeText(in: targetLineRange, replacementString: replacement.string) {
-                storage.replaceCharacters(in: targetLineRange, with: replacement)
-                didChangeText()
-                setSelectedRange(NSRange(location: sel.location + prefix.length, length: sel.length))
-                typingAttributes = qAttrs
-                onTypingFormatChanged?()
-            }
+            applyBlockPrefix(
+                prefix: makeQuotePrefix(),
+                bodyAttrs: qAttrs,
+                nextTypingAttrs: qAttrs
+            )
 
         case .inlineCode:
             let codeAttrs = PlaceholderNoteTextView.inlineCodeAttributes(
@@ -1639,6 +2376,7 @@ final class PlaceholderNSTextView: NSTextView {
                 if shouldChangeText(in: sel, replacementString: nil) {
                     storage.beginEditing()
                     storage.enumerateAttributes(in: sel, options: []) { attrs, subRange, _ in
+                        guard attrs[.attachment] == nil else { return }
                         var updated = isCurrentlyCode ? clean : codeAttrs
                         if let para = attrs[.paragraphStyle] {
                             updated[.paragraphStyle] = para
@@ -1923,18 +2661,23 @@ final class PlaceholderNSTextView: NSTextView {
         if flags == .command {
             switch key {
             case "v":
+                onEditorInteraction?()
                 paste(nil)
                 return true
             case "b":
+                onEditorInteraction?()
                 applyFormatAction(.toggleBold)
                 return true
             case "i":
+                onEditorInteraction?()
                 applyFormatAction(.toggleItalic)
                 return true
             case "u":
+                onEditorInteraction?()
                 applyFormatAction(.toggleUnderline)
                 return true
             case "\\":
+                onEditorInteraction?()
                 applyFormatAction(.clearFormatting)
                 return true
             default:
@@ -1943,15 +2686,18 @@ final class PlaceholderNSTextView: NSTextView {
         } else if flags == [.command, .shift] {
             switch key {
             case "h":
-                applyFormatAction(.toggleHighlight)
+                onEditorInteraction?()
+                applyFormatAction(.toggleHighlight(nil))
                 return true
             case "x":
+                onEditorInteraction?()
                 applyFormatAction(.toggleStrikethrough)
                 return true
             default:
                 break
             }
         } else if flags == [.command, .shift, .option], key == "v" {
+            onEditorInteraction?()
             pasteAsPlainText(nil)
             return true
         }
@@ -2323,11 +3069,36 @@ final class PlaceholderNSTextView: NSTextView {
             strikeItem.image = NSImage(systemSymbolName: "strikethrough", accessibilityDescription: nil)
             styleSubmenu.addItem(strikeItem)
 
-            let highlightItem = NSMenuItem(title: "标黄高亮", action: #selector(handleMenuHighlight), keyEquivalent: "H")
-            highlightItem.target = self
-            highlightItem.state = state.isHighlighted ? .on : .off
-            highlightItem.image = NSImage(systemSymbolName: "highlighter", accessibilityDescription: nil)
-            styleSubmenu.addItem(highlightItem)
+            let highlightSubmenu = NSMenu(title: "高亮颜色")
+            let preferredHighlight = UserPreferences.shared.preferredNoteHighlightColor
+            for color in NoteHighlightColor.allCases {
+                let item = NSMenuItem(
+                    title: color.title,
+                    action: #selector(handleMenuHighlightColor(_:)),
+                    keyEquivalent: color == preferredHighlight ? "H" : ""
+                )
+                item.target = self
+                item.representedObject = color.rawValue
+                item.state = state.highlightColor == color ? .on : .off
+                item.image = color.menuSwatchImage(diameter: 10)
+                highlightSubmenu.addItem(item)
+            }
+            if state.isHighlighted {
+                highlightSubmenu.addItem(.separator())
+                let removeHighlightItem = NSMenuItem(
+                    title: "取消高亮",
+                    action: #selector(handleMenuRemoveHighlight),
+                    keyEquivalent: ""
+                )
+                removeHighlightItem.target = self
+                removeHighlightItem.image = NSImage(systemSymbolName: "eraser", accessibilityDescription: nil)
+                highlightSubmenu.addItem(removeHighlightItem)
+            }
+            let highlightRoot = NSMenuItem(title: "高亮颜色", action: nil, keyEquivalent: "")
+            highlightRoot.state = state.isHighlighted ? .on : .off
+            highlightRoot.image = NSImage(systemSymbolName: "highlighter", accessibilityDescription: nil)
+            highlightRoot.submenu = highlightSubmenu
+            styleSubmenu.addItem(highlightRoot)
 
             let codeItem = NSMenuItem(title: "行内代码", action: #selector(handleMenuInlineCode), keyEquivalent: "")
             codeItem.target = self
@@ -2368,7 +3139,13 @@ final class PlaceholderNSTextView: NSTextView {
 
     @objc private func handleMenuBold() { applyFormatAction(.toggleBold) }
     @objc private func handleMenuItalic() { applyFormatAction(.toggleItalic) }
-    @objc private func handleMenuHighlight() { applyFormatAction(.toggleHighlight) }
+    @objc private func handleMenuHighlightColor(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let color = NoteHighlightColor(rawValue: raw) else { return }
+        UserPreferences.shared.preferredNoteHighlightColor = color
+        applyFormatAction(.toggleHighlight(color))
+    }
+    @objc private func handleMenuRemoveHighlight() { applyFormatAction(.removeHighlight) }
     @objc private func handleMenuUnderline() { applyFormatAction(.toggleUnderline) }
     @objc private func handleMenuStrikethrough() { applyFormatAction(.toggleStrikethrough) }
     @objc private func handleMenuInlineCode() { applyFormatAction(.insertMarkdown(.inlineCode)) }
