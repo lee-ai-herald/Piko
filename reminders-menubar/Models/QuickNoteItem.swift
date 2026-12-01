@@ -184,6 +184,7 @@ struct QuickNoteItem: Identifiable, Codable, Equatable {
     }
     var colorTag: NoteColorTag
     var isPinned: Bool
+    var manualOrder: Int?
     var createdAt: Date
     var updatedAt: Date
     var revision: Int = 0
@@ -198,6 +199,7 @@ struct QuickNoteItem: Identifiable, Codable, Equatable {
         case imageFileNames
         case colorTag
         case isPinned
+        case manualOrder
         case createdAt
         case updatedAt
     }
@@ -251,6 +253,7 @@ struct QuickNoteItem: Identifiable, Codable, Equatable {
             createdAt: createdAt,
             updatedAt: updatedAt
         )
+        manualOrder = try container.decodeIfPresent(Int.self, forKey: .manualOrder)
     }
 
     private mutating func recomputeDerivedText() {

@@ -189,6 +189,7 @@ struct PinnedPanelView: View {
                 )
                 .preferredColorScheme(userPreferences.rmbColorScheme.colorScheme)
             }
+            .alert(item: panelController.isCornerMiniMode ? .constant(nil) : $pinnedStore.reminderActionError) { $0.alert }
             .onChange(of: pinnedStore.activeTab) { _ in cancelCrossColumnDrag() }
             .onChange(of: pinnedStore.isCollapsed) { _ in cancelCrossColumnDrag() }
             .onChange(of: panelController.isCornerMiniMode) { _ in cancelCrossColumnDrag() }
@@ -605,18 +606,17 @@ struct PinnedPanelView: View {
 
     private func finishCrossColumnDrag(item: ReminderItem, at point: CGPoint) {
         updateCrossColumnDrag(item: item, at: point)
-        let preservedSpan = max(1, pinnedStore.effectiveSchedule(for: item).spanDays)
 
         if let monthKey = hoveredDropMonthDateKey,
            let targetDay = PinnedTaskSchedule.date(fromKey: monthKey) {
             withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
-                pinnedStore.setDaySpan(for: item.id, startDate: targetDay, spanDays: preservedSpan)
+                pinnedStore.moveDaySpan(for: item.id, to: targetDay)
                 pinnedStore.selectDate(targetDay)
             }
         } else if let dayIdx = hoveredDropDayIndex, pinnedStore.visibleDays.indices.contains(dayIdx) {
             let targetDay = pinnedStore.visibleDays[dayIdx]
             withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
-                pinnedStore.setDaySpan(for: item.id, startDate: targetDay, spanDays: preservedSpan)
+                pinnedStore.moveDaySpan(for: item.id, to: targetDay)
                 pinnedStore.selectDate(targetDay)
             }
         } else if let minute = hoveredDropMinute {
@@ -782,7 +782,7 @@ private struct TaskPoolColumn: View {
                     .onSubmit {
                         let title = quickAddText.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !title.isEmpty else { return }
-                        if pinnedStore.quickCreate(title: title) {
+                        if pinnedStore.quickCreate(title: title, reportsFailure: true) {
                             quickAddText = ""
                         }
                     }
@@ -1122,7 +1122,7 @@ private struct TaskPoolRow: View {
             }
             Divider()
             Button("删除任务", role: .destructive) {
-                pinnedStore.removeItem(reminderItem.reminder)
+                pinnedStore.removeItemFromBoard(reminderItem.reminder)
             }
         }
     }
@@ -1862,7 +1862,7 @@ private struct DaySpanBlockView: View {
                         pinnedStore.unscheduleCompletely(for: reminderItem.id)
                     }
                     Button("删除任务", role: .destructive) {
-                        pinnedStore.removeItem(reminderItem.reminder)
+                        pinnedStore.removeItemFromBoard(reminderItem.reminder)
                     }
                 }
         }
@@ -1925,7 +1925,7 @@ private struct DaySpanBlockView: View {
                             withAnimation(.spring(response: 0.22, dampingFraction: 0.82)) {
                                 if let baseStart = schedule.startDate,
                                    let nextStart = Calendar.current.date(byAdding: .day, value: delta, to: baseStart) {
-                                    pinnedStore.setDaySpan(for: reminderItem.id, startDate: nextStart, spanDays: schedule.spanDays)
+                                    pinnedStore.moveDaySpan(for: reminderItem.id, to: nextStart)
                                 }
                                 isMoving = false
                                 moveDeltaY = 0
@@ -2609,7 +2609,7 @@ private struct HourlySlotBlockView: View {
                         pinnedStore.unscheduleCompletely(for: reminderItem.id)
                     }
                     Button("删除任务", role: .destructive) {
-                        pinnedStore.removeItem(reminderItem.reminder)
+                        pinnedStore.removeItemFromBoard(reminderItem.reminder)
                     }
                 }
         }
@@ -3408,7 +3408,7 @@ struct CompletedTaskRow: View {
             }
             Divider()
             Button("删除任务", role: .destructive) {
-                pinnedStore.removeItem(reminderItem.reminder)
+                pinnedStore.removeItemFromBoard(reminderItem.reminder)
             }
         }
     }

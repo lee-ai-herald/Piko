@@ -104,8 +104,11 @@ struct KeyboardSettingsTab: View {
                 .disabled(!isEnabled.wrappedValue)
 
                 Button("默认") {
-                    KeyboardShortcutService.shared.reset(name)
-                    refreshConflictState()
+                    if let conflicting = keyboardShortcutService.reset(name) {
+                        conflictMessage = "无法恢复「\(title)」的默认快捷键。该快捷键已被「\(conflicting)」占用。"
+                    } else {
+                        refreshConflictState()
+                    }
                 }
                 .controlSize(.small)
                 .fixedSize()

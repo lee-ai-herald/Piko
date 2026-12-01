@@ -59,6 +59,17 @@ enum BoardTab: String, CaseIterable, Identifiable {
 struct CompletionUndoToast: Equatable {
     let reminderId: String
     let title: String
+    let completions: [ReminderCompletion]
+}
+
+struct ReminderActionError: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+
+    var alert: Alert {
+        Alert(title: Text(title), message: Text(message), dismissButton: .default(Text("好")))
+    }
 }
 
 @MainActor
@@ -79,6 +90,7 @@ final class PinnedRemindersStore: ObservableObject {
     @Published private(set) var completedItems: [ReminderItem] = []
     @Published private(set) var completingIds: Set<String> = []
     @Published var lastCompletionToast: CompletionUndoToast?
+    @Published var reminderActionError: ReminderActionError?
     @Published var schedules: [String: PinnedTaskSchedule]
     @Published var weekStartDate: Date = Calendar.current.startOfDay(for: Date())
     @Published var displayedMonthDate: Date = Calendar.current.startOfDay(for: Date())
@@ -201,9 +213,7 @@ final class PinnedRemindersStore: ObservableObject {
 
     /// Resolves the target Apple Reminders list for newly created tasks, ensuring it is currently synced.
     var defaultSavingCalendar: EKCalendar? {
-        let calendars = availableCalendars.isEmpty ? RemindersService.shared.getCalendars() : availableCalendars
-        let excluded = UserPreferences.shared.excludedReminderCalendarIdentifiers
-        let synced = calendars.filter { !excluded.contains($0.calendarIdentifier) }
+        let synced = writableSyncedCalendars
         guard !synced.isEmpty else { return nil }
 
         if let preferredId = UserPreferences.shared.preferredCalendarIdentifierForSaving,
@@ -211,10 +221,16 @@ final class PinnedRemindersStore: ObservableObject {
             return preferred
         }
         if let systemDefault = RemindersService.shared.getDefaultCalendar(),
-           synced.contains(where: { $0.calendarIdentifier == systemDefault.calendarIdentifier }) {
-            return systemDefault
+           let matching = synced.first(where: { $0.calendarIdentifier == systemDefault.calendarIdentifier }) {
+            return matching
         }
         return synced.first
+    }
+
+    var writableSyncedCalendars: [EKCalendar] {
+        let calendars = availableCalendars.isEmpty ? RemindersService.shared.getCalendars() : availableCalendars
+        let excluded = UserPreferences.shared.excludedReminderCalendarIdentifiers
+        return calendars.filter { $0.allowsContentModifications && !excluded.contains($0.calendarIdentifier) }
     }
 
     // MARK: - Date navigation
@@ -390,20 +406,22 @@ final class PinnedRemindersStore: ObservableObject {
 
     /// Effective schedule for an item: uses user's explicit schedule, or falls back to its Apple Reminders due date.
     func effectiveSchedule(for item: ReminderItem) -> PinnedTaskSchedule {
-        if let stored = schedules[item.id] {
-            return stored
-        }
-        if let dueDate = item.reminder.resolvedDueDate {
+        schedules[item.id] ?? appleSchedule(for: item.reminder)
+    }
+
+    private func appleSchedule(for reminder: EKReminder) -> PinnedTaskSchedule {
+        let id = reminder.calendarItemIdentifier
+        if let dueDate = reminder.resolvedDueDate {
             let key = PinnedTaskSchedule.dateKey(for: dueDate)
             var slots: [String: DayTimeSlot] = [:]
-            if item.reminder.hasTime {
+            if reminder.hasTime {
                 let comps = Calendar.current.dateComponents([.hour, .minute], from: dueDate)
                 let mins = (comps.hour ?? 9) * 60 + (comps.minute ?? 0)
                 slots[key] = DayTimeSlot(startMinute: mins, durationMinutes: 60)
             }
-            return PinnedTaskSchedule(reminderId: item.id, startDateKey: key, spanDays: 1, daySlots: slots)
+            return PinnedTaskSchedule(reminderId: id, startDateKey: key, daySlots: slots)
         }
-        return PinnedTaskSchedule(reminderId: item.id)
+        return PinnedTaskSchedule(reminderId: id)
     }
 
     /// Tasks shown in the Middle Week Column (both active & completed so finished schedules stay visible!)
@@ -468,21 +486,20 @@ final class PinnedRemindersStore: ObservableObject {
     // MARK: - Create / Edit / Complete / Delete
 
     @discardableResult
-    func quickCreate(title: String, notes: String? = nil) -> Bool {
+    func quickCreate(title: String, notes: String? = nil, reportsFailure: Bool = false) -> Bool {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        guard let targetCalendar = defaultSavingCalendar else { return false }
-        guard let reminder = RemindersService.shared.createQuickReminder(
-            title: trimmed,
-            notes: notes,
-            in: targetCalendar
-        ) else {
+        do {
+            guard let targetCalendar = defaultSavingCalendar else { throw ReminderWriteError.noWritableList }
+            let reminder = try RemindersService.shared.createQuickReminder(title: trimmed, notes: notes, in: targetCalendar)
+            invalidateInFlightRefresh()
+            allItems.insert(ReminderItem(for: reminder), at: 0)
+            NotificationCenter.default.post(name: .remindersDataShouldUpdate, object: nil)
+            return true
+        } catch {
+            if reportsFailure { reportWriteError("无法新建任务", error) }
             return false
         }
-        invalidateInFlightRefresh()
-        allItems.insert(ReminderItem(for: reminder), at: 0)
-        NotificationCenter.default.post(name: .remindersDataShouldUpdate, object: nil)
-        return true
     }
 
     @discardableResult
@@ -545,63 +562,50 @@ final class PinnedRemindersStore: ObservableObject {
     }
 
     func completeItem(_ reminderItem: ReminderItem) {
-        let isRecurring = reminderItem.reminder.hasRecurrenceRules
-        let itemTitle = reminderItem.reminder.title ?? ""
-
-        // Keep schedules[id] intact for non-recurring tasks so completed items stay visible
-        // on Calendar & Hourly Timeline AND restore cleanly via Undo.
-        RemindersService.shared.complete(reminderItem: reminderItem)
-
-        if !isRecurring {
-            let completedCopy = ReminderItem(for: reminderItem.reminder, withChildren: reminderItem.childReminders)
-            withAnimation(.easeInOut(duration: 0.18)) {
-                allItems.removeAll { $0.id == reminderItem.id }
-                completedItems.removeAll { $0.id == reminderItem.id }
-                completedItems.insert(completedCopy, at: 0)
+        do {
+            let completions = try RemindersService.shared.complete(reminderItem: reminderItem)
+            if !completions.isEmpty {
+                invalidateInFlightRefresh()
+                if reminderItem.reminder.hasRecurrenceRules {
+                    // The next recurrence follows its new Apple Reminders deadline.
+                    if schedules.removeValue(forKey: reminderItem.id) != nil {
+                        persistSchedules()
+                    }
+                } else {
+                    showCompletionToast(for: reminderItem, completions: completions)
+                }
+                if let linkedId = PomodoroService.shared.linkedTaskId,
+                   linkedId == reminderItem.id || completions.contains(where: { $0.id == linkedId }) {
+                    PomodoroService.shared.clearLinkedTask()
+                }
             }
-            showCompletionToast(id: reminderItem.id, title: itemTitle)
-        } else {
-            // Clear stale local schedule so the next recurrence follows EventKit's updated due date.
-            schedules.removeValue(forKey: reminderItem.id)
-            persistSchedules()
+        } catch {
+            reportWriteError("无法完成任务", error)
         }
-
-        if PomodoroService.shared.linkedTaskId == reminderItem.id {
-            PomodoroService.shared.clearLinkedTask()
-        }
-
-        Task {
-            await updateMenuBarCount()
-        }
-        NotificationCenter.default.post(name: .remindersDataShouldUpdate, object: nil)
+        requestRefresh()
     }
 
     func uncompleteItem(_ reminderItem: ReminderItem) {
-        RemindersService.shared.uncomplete(reminderItem: reminderItem)
-        let restoredCopy = ReminderItem(for: reminderItem.reminder, withChildren: reminderItem.childReminders)
-
-        withAnimation(.easeInOut(duration: 0.18)) {
-            completedItems.removeAll { $0.id == reminderItem.id }
-            allItems.removeAll { $0.id == reminderItem.id }
-            allItems.insert(restoredCopy, at: 0)
-            if lastCompletionToast?.reminderId == reminderItem.id {
-                lastCompletionToast = nil
-            }
-        }
-
-        Task {
-            await updateMenuBarCount()
-        }
-        NotificationCenter.default.post(name: .remindersDataShouldUpdate, object: nil)
+        restoreCompletion(reminderId: reminderItem.id)
     }
 
     func undoLastCompletion() {
         guard let toast = lastCompletionToast else { return }
-        toastDismissWork?.cancel()
-        lastCompletionToast = nil
-        if let completed = completedItems.first(where: { $0.id == toast.reminderId }) {
-            uncompleteItem(completed)
+        restoreCompletion(reminderId: toast.reminderId)
+    }
+
+    private func restoreCompletion(reminderId: String) {
+        let undo = lastCompletionToast.flatMap { $0.reminderId == reminderId ? $0 : nil }
+        do {
+            try RemindersService.shared.uncomplete(reminderId: reminderId, undoing: undo?.completions)
+            invalidateInFlightRefresh()
+            if undo != nil { dismissCompletionToast() }
+        } catch {
+            // Leave the undo available for a retry after Apple Reminders recovers.
+            if undo != nil { toastDismissWork?.cancel() }
+            reportWriteError("无法恢复任务", error)
         }
+        requestRefresh()
     }
 
     func dismissCompletionToast() {
@@ -611,14 +615,15 @@ final class PinnedRemindersStore: ObservableObject {
         }
     }
 
-    private func showCompletionToast(id: String, title: String) {
+    private func showCompletionToast(for item: ReminderItem, completions: [ReminderCompletion]) {
         toastDismissWork?.cancel()
+        let toast = CompletionUndoToast(reminderId: item.id, title: item.title, completions: completions)
         withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-            lastCompletionToast = CompletionUndoToast(reminderId: id, title: title)
+            lastCompletionToast = toast
         }
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
-                if self?.lastCompletionToast?.reminderId == id {
+                if self?.lastCompletionToast == toast {
                     withAnimation(.easeOut(duration: 0.18)) {
                         self?.lastCompletionToast = nil
                     }
@@ -631,25 +636,43 @@ final class PinnedRemindersStore: ObservableObject {
 
     func updatePriority(for reminder: EKReminder, priority: EKReminderPriority) {
         reminder.ekPriority = priority
-        RemindersService.shared.save(reminder: reminder)
-        NotificationCenter.default.post(name: .remindersDataShouldUpdate, object: nil)
+        do {
+            try RemindersService.shared.save(reminder: reminder)
+            NotificationCenter.default.post(name: .remindersDataShouldUpdate, object: nil)
+        } catch {
+            reportWriteError("无法修改优先级", error)
+            requestRefresh()
+        }
     }
 
-    func removeItem(_ reminder: EKReminder) {
+    func removeItemFromBoard(_ reminder: EKReminder) {
+        do {
+            try removeItem(reminder)
+        } catch {
+            reportWriteError("无法删除任务", error)
+        }
+    }
+
+    func removeItem(_ reminder: EKReminder) throws {
         let id = reminder.calendarItemIdentifier
+        try RemindersService.shared.remove(reminder: reminder)
+        invalidateInFlightRefresh()
         allItems.removeAll { $0.id == id }
         completedItems.removeAll { $0.id == id }
         completingIds.remove(id)
         if lastCompletionToast?.reminderId == id {
-            lastCompletionToast = nil
+            dismissCompletionToast()
         }
         schedules.removeValue(forKey: id)
         persistSchedules()
         if PomodoroService.shared.linkedTaskId == id {
             PomodoroService.shared.clearLinkedTask()
         }
-        RemindersService.shared.remove(reminder: reminder)
         NotificationCenter.default.post(name: .remindersDataShouldUpdate, object: nil)
+    }
+
+    private func reportWriteError(_ title: String, _ error: Error) {
+        reminderActionError = ReminderActionError(title: title, message: error.localizedDescription)
     }
 
     private func findItem(byId id: String) -> ReminderItem? {
@@ -658,93 +681,44 @@ final class PinnedRemindersStore: ObservableObject {
 
     // MARK: - Left Column Mutations (Day-Dimension Occupancy)
 
-    func setDaySpan(
-        for reminderId: String,
-        startDate: Date,
-        spanDays: Int,
-        syncReminderDueDate: Bool = true
-    ) {
-        invalidateInFlightRefresh()
-        let cal = Calendar.current
-        let normalizedStart = cal.startOfDay(for: startDate)
-        let clampedSpan = max(1, min(30, spanDays))
-
-        var sched = schedules[reminderId] ?? {
-            if let item = findItem(byId: reminderId) {
-                return effectiveSchedule(for: item)
-            }
-            return PinnedTaskSchedule(reminderId: reminderId)
-        }()
-
-        let oldStartKey = sched.startDateKey
-        let newStartKey = PinnedTaskSchedule.dateKey(for: normalizedStart)
-        let validKeys = Set((0..<clampedSpan).compactMap { offset -> String? in
-            guard let day = cal.date(byAdding: .day, value: offset, to: normalizedStart) else { return nil }
-            return PinnedTaskSchedule.dateKey(for: day)
-        })
-
-        // Migrate single start-day slot when rescheduling to a new date, and prune out-of-range ghost slots.
-        if !sched.daySlots.isEmpty {
-            var updatedSlots = sched.daySlots.filter { validKeys.contains($0.key) }
-            if updatedSlots.isEmpty,
-               sched.daySlots.count == 1,
-               let oldStartKey,
-               let singleSlot = sched.daySlots[oldStartKey] {
-                updatedSlots[newStartKey] = singleSlot
-            }
-            sched.daySlots = updatedSlots
-        }
-
-        sched.startDateKey = newStartKey
-        sched.spanDays = clampedSpan
-        schedules[reminderId] = sched
-        persistSchedules()
-
-        if syncReminderDueDate,
-           let item = findItem(byId: reminderId),
-           let endDate = sched.endDate {
-            let endKey = PinnedTaskSchedule.dateKey(for: endDate)
-            if let endSlot = sched.daySlots[endKey],
-               let datedSlot = cal.date(
-                bySettingHour: endSlot.startMinute / 60,
-                minute: endSlot.startMinute % 60,
-                second: 0,
-                of: endDate
-               ) {
-                RemindersService.shared.updateDeadline(for: item.reminder, date: datedSlot, withTime: true)
-            } else if item.reminder.hasTime, let existingDue = item.reminder.resolvedDueDate {
-                RemindersService.shared.updateDeadline(
-                    for: item.reminder,
-                    date: endDate.withTime(from: existingDue),
-                    withTime: true
-                )
-            } else {
-                RemindersService.shared.updateDeadline(for: item.reminder, date: endDate, withTime: false)
-            }
-        }
+    func setDaySpan(for reminderId: String, startDate: Date, spanDays: Int) {
+        guard let item = findItem(byId: reminderId) else { return }
+        let previous = effectiveSchedule(for: item)
+        var schedule = previous
+        schedule.resizeDaySpan(startingAt: startDate, spanDays: spanDays)
+        guard schedule != previous else { return }
+        saveDaySpan(schedule, for: item.reminder)
     }
 
-    func clearDaySpan(for reminderId: String) {
-        unscheduleCompletely(for: reminderId)
+    func moveDaySpan(for reminderId: String, to startDate: Date) {
+        guard let item = findItem(byId: reminderId) else { return }
+        let previous = effectiveSchedule(for: item)
+        var schedule = previous
+        schedule.moveDaySpan(to: startDate)
+        guard schedule != previous else { return }
+        saveDaySpan(schedule, for: item.reminder)
+    }
+
+    private func saveDaySpan(_ schedule: PinnedTaskSchedule, for reminder: EKReminder) {
+        guard let endDate = schedule.endDate else { return }
+        let endKey = PinnedTaskSchedule.dateKey(for: endDate)
+        let time: Date?
+        if let endSlot = schedule.daySlots[endKey] {
+            time = date(endDate, withSlot: endSlot)
+        } else if reminder.hasTime, let existingDue = reminder.resolvedDueDate {
+            time = endDate.withTime(from: existingDue)
+        } else {
+            time = nil
+        }
+        guard writeDeadline(for: reminder, date: time ?? endDate, withTime: time != nil) else { return }
+        saveSchedule(schedule, for: reminder, deadlineWasSaved: true)
     }
 
     /// Moves a task cleanly back to "待安排": clears day span, all hourly slots, recurrence rules, and Apple Reminders due date.
     func unscheduleCompletely(for reminderId: String) {
-        invalidateInFlightRefresh()
-        schedules[reminderId] = PinnedTaskSchedule(
-            reminderId: reminderId,
-            startDateKey: nil,
-            spanDays: 1,
-            daySlots: [:]
-        )
-        persistSchedules()
-
-        if let item = findItem(byId: reminderId) {
-            if item.reminder.hasRecurrenceRules {
-                item.reminder.removeAllRecurrenceRules()
-            }
-            RemindersService.shared.updateDeadline(for: item.reminder, date: nil, withTime: false)
-        }
+        guard let item = findItem(byId: reminderId),
+              writeDeadline(for: item.reminder, date: nil, clearRecurrence: true) else { return }
+        saveSchedule(PinnedTaskSchedule(reminderId: reminderId), for: item.reminder, deadlineWasSaved: true)
     }
 
     // MARK: - Right Column Mutations (Same-Day Hourly Occupancy)
@@ -753,72 +727,106 @@ final class PinnedRemindersStore: ObservableObject {
         for reminderId: String,
         on date: Date? = nil,
         startMinute: Int,
-        durationMinutes: Int? = nil,
-        syncReminderDueDate: Bool = true
+        durationMinutes: Int? = nil
     ) {
-        invalidateInFlightRefresh()
-        let cal = Calendar.current
-        let targetDate = cal.startOfDay(for: date ?? selectedDate)
+        guard let item = findItem(byId: reminderId) else { return }
+        let targetDate = Calendar.current.startOfDay(for: date ?? selectedDate)
         let key = PinnedTaskSchedule.dateKey(for: targetDate)
+        var schedule = effectiveSchedule(for: item)
+        let existingDuration = schedule.daySlots[key]?.durationMinutes ?? 60
+        let slot = DayTimeSlot(startMinute: startMinute, durationMinutes: durationMinutes ?? existingDuration)
 
-        var sched = schedules[reminderId] ?? {
-            if let item = findItem(byId: reminderId) {
-                return effectiveSchedule(for: item)
-            }
-            return PinnedTaskSchedule(reminderId: reminderId)
-        }()
-
-        let existingDur = sched.daySlots[key]?.durationMinutes ?? 60
-        let newSlot = DayTimeSlot(startMinute: startMinute, durationMinutes: durationMinutes ?? existingDur)
-
-        // Ensure day-dimension span covers targetDate without stretching an unrelated earlier/later task across the gap.
-        if sched.startDateKey == nil {
-            sched.startDateKey = key
-            sched.spanDays = 1
-        } else if let start = sched.startDate, let end = sched.endDate {
-            let normStart = cal.startOfDay(for: start)
-            let normEnd = cal.startOfDay(for: end)
-            if targetDate < normStart || targetDate > normEnd {
-                sched.startDateKey = key
-                sched.spanDays = 1
-                sched.daySlots = [:]
-            }
+        if let start = schedule.startDate, let end = schedule.endDate, (start...end).contains(targetDate) {
+            schedule.daySlots[key] = slot
+        } else {
+            schedule.resizeDaySpan(startingAt: targetDate, spanDays: 1)
+            schedule.daySlots[key] = slot
         }
 
-        sched.daySlots[key] = newSlot
-        schedules[reminderId] = sched
-        persistSchedules()
-
-        if syncReminderDueDate,
-           sched.spanDays == 1,
-           let item = findItem(byId: reminderId) {
-            let slotDate = cal.date(
-                bySettingHour: newSlot.startMinute / 60,
-                minute: newSlot.startMinute % 60,
-                second: 0,
-                of: targetDate
-            ) ?? targetDate
-            RemindersService.shared.updateDeadline(for: item.reminder, date: slotDate, withTime: true)
+        let syncDeadline = schedule.spanDays == 1
+        if syncDeadline {
+            let slotDate = self.date(targetDate, withSlot: slot) ?? targetDate
+            guard writeDeadline(for: item.reminder, date: slotDate, withTime: true) else { return }
         }
+        saveSchedule(schedule, for: item.reminder, deadlineWasSaved: syncDeadline)
     }
 
     func clearTimeSlot(for reminderId: String, on date: Date? = nil) {
-        invalidateInFlightRefresh()
+        guard let item = findItem(byId: reminderId) else { return }
         let key = PinnedTaskSchedule.dateKey(for: date ?? selectedDate)
-        var sched = schedules[reminderId] ?? {
-            if let item = findItem(byId: reminderId) {
-                return effectiveSchedule(for: item)
+        var schedule = effectiveSchedule(for: item)
+        guard let removedSlot = schedule.daySlots.removeValue(forKey: key) else { return }
+        let appleSlot = appleSchedule(for: item.reminder).daySlots[key]
+        let syncDeadline = schedule.spanDays == 1 && schedule.startDateKey == key
+            && appleSlot?.startMinute == removedSlot.startMinute
+        if syncDeadline {
+            do {
+                try RemindersService.shared.clearDeadlineTime(for: item.reminder)
+            } catch {
+                reportWriteError("无法移除任务时段", error)
+                return
             }
-            return PinnedTaskSchedule(reminderId: reminderId)
-        }()
-        sched.daySlots.removeValue(forKey: key)
-        schedules[reminderId] = sched
+        }
+        saveSchedule(schedule, for: item.reminder, deadlineWasSaved: syncDeadline)
+    }
+
+    func recordEditedSchedule(for reminder: EKReminder, startDate: Date?, spanDays: Int, slot: DayTimeSlot?) {
+        let id = reminder.calendarItemIdentifier
+        var schedule = PinnedTaskSchedule(reminderId: id)
+        if let startDate {
+            if let existing = schedules[id] {
+                schedule = existing
+            }
+            if schedule.spanDays == spanDays {
+                schedule.moveDaySpan(to: startDate)
+            } else {
+                schedule.resizeDaySpan(startingAt: startDate, spanDays: spanDays)
+            }
+            schedule.daySlots[PinnedTaskSchedule.dateKey(for: startDate)] = slot
+        }
+        saveSchedule(schedule, for: reminder, deadlineWasSaved: true)
+    }
+
+    private func date(_ date: Date, withSlot slot: DayTimeSlot) -> Date? {
+        Calendar.current.date(bySettingHour: slot.startMinute / 60, minute: slot.startMinute % 60, second: 0, of: date)
+    }
+
+    private func writeDeadline(
+        for reminder: EKReminder,
+        date: Date?,
+        withTime: Bool = false,
+        clearRecurrence: Bool = false
+    ) -> Bool {
+        do {
+            try RemindersService.shared.updateDeadline(
+                for: reminder,
+                date: date,
+                withTime: withTime,
+                clearRecurrence: clearRecurrence
+            )
+            return true
+        } catch {
+            reportWriteError("无法更新任务排期", error)
+            return false
+        }
+    }
+
+    private func saveSchedule(_ schedule: PinnedTaskSchedule, for reminder: EKReminder, deadlineWasSaved: Bool) {
+        var updated = schedule
+        if deadlineWasSaved || updated.syncedDeadline == nil {
+            updated.syncedDeadline = ReminderDeadline(reminder.dueDateComponents)
+        }
+        guard schedules[updated.reminderId] != updated else { return }
+        if deadlineWasSaved { invalidateInFlightRefresh() }
+        schedules[updated.reminderId] = updated
         persistSchedules()
     }
 
     // MARK: - Panel Visibility & Tab Switching
 
     func showPanel(tab: BoardTab? = nil, expandIfCollapsed: Bool = true) {
+        let controller = PinnedPanelController.shared
+        guard !controller.focusAttachedSheetIfNeeded() else { return }
         if let tab {
             activeTab = tab
         }
@@ -826,7 +834,6 @@ final class PinnedRemindersStore: ObservableObject {
             isCollapsed = false
         }
         isPanelVisible = true
-        let controller = PinnedPanelController.shared
         if controller.isCornerMiniMode, let tab {
             controller.switchCornerMiniTab(tab)
         }
@@ -834,12 +841,15 @@ final class PinnedRemindersStore: ObservableObject {
     }
 
     func hidePanel() {
+        let controller = PinnedPanelController.shared
+        guard !controller.focusAttachedSheetIfNeeded() else { return }
         isPanelVisible = false
-        PinnedPanelController.shared.hide()
+        controller.hide()
     }
 
     func togglePanelVisibility(tab: BoardTab? = nil) {
         let controller = PinnedPanelController.shared
+        guard !controller.focusAttachedSheetIfNeeded() else { return }
         let actuallyVisible = isPanelVisible && controller.isAnyPanelVisible
 
         if actuallyVisible {
@@ -924,22 +934,30 @@ final class PinnedRemindersStore: ObservableObject {
         }
         let limit = (completedTimeRange == .all) ? 500 : 150
         let doneItems = Array(recentCompleted.prefix(limit)).map { ReminderItem(for: $0) }
-        self.allItems = activeItems
-        self.completedItems = doneItems
-        PomodoroService.shared.reconcileLinkedTask(with: activeItems)
+        let visibleItems = activeItems + doneItems
+        var updatedSchedules = schedules
+        for item in visibleItems {
+            guard var schedule = updatedSchedules[item.id] else { continue }
+            let deadline = ReminderDeadline(item.dueDateComponents)
+            guard schedule.syncedDeadline != deadline else { continue }
+            schedule.reconcileDeadline(deadline, appleSchedule: appleSchedule(for: item.reminder))
+            updatedSchedules[item.id] = schedule
+        }
 
         // Only prune orphaned schedules when we have a complete unfiltered view (not 30-day capped / filtered),
         // preventing accidental schedule erasure during partial fetches or edit races.
-        if !isFilteringCalendars && completedTimeRange == .all && doneItems.count < limit {
-            let validIds = Set(activeItems.map(\.id)).union(Set(doneItems.map(\.id)))
-            if !validIds.isEmpty {
-                let prunedSchedules = schedules.filter { validIds.contains($0.key) }
-                if prunedSchedules.count != schedules.count {
-                    schedules = prunedSchedules
-                    persistSchedules()
-                }
-            }
+        if !isFilteringCalendars && completedTimeRange == .all && doneItems.count < limit && !visibleItems.isEmpty {
+            let validIds = Set(visibleItems.map(\.id))
+            updatedSchedules = updatedSchedules.filter { validIds.contains($0.key) }
         }
+        if updatedSchedules != schedules {
+            schedules = updatedSchedules
+            persistSchedules()
+        }
+
+        self.allItems = activeItems
+        self.completedItems = doneItems
+        PomodoroService.shared.reconcileLinkedTask(with: activeItems)
 
         await updateMenuBarCount()
     }

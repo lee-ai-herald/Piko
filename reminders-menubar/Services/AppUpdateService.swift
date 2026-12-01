@@ -550,6 +550,7 @@ final class AppUpdateService: ObservableObject {
                 release: release,
                 targetAppURL: prepared.targetAppURL,
                 stagedAppURL: prepared.stagedAppURL,
+                currentAppURL: currentBundleURL,
                 workDir: workDir
             )
         } catch let nsError as NSError where nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
@@ -736,6 +737,7 @@ final class AppUpdateService: ObservableObject {
         release: AppUpdateRelease,
         targetAppURL: URL,
         stagedAppURL: URL,
+        currentAppURL: URL,
         workDir: URL
     ) throws {
         let script = """
@@ -743,8 +745,17 @@ final class AppUpdateService: ObservableObject {
         TARGET="$2"
         STAGED="$3"
         WORKDIR="$4"
-        BACKUP="${TARGET}.piko-backup.$$"
-        trap 'rm -rf "$WORKDIR"' EXIT
+        CURRENT="$5"
+        SWAP_DIR=""
+        BACKUP=""
+
+        cleanup() {
+            rm -rf "$WORKDIR"
+            if [ -n "$SWAP_DIR" ] && [ ! -e "$BACKUP" ]; then
+                rm -rf "$SWAP_DIR"
+            fi
+        }
+        trap cleanup EXIT
 
         i=0
         while kill -0 "$PID" 2>/dev/null && [ $i -lt 200 ]; do
@@ -756,22 +767,41 @@ final class AppUpdateService: ObservableObject {
             exit 1
         fi
 
-        if [ -e "$TARGET" ]; then
-            mv "$TARGET" "$BACKUP" || exit 1
-        fi
-
-        if mv "$STAGED" "$TARGET"; then
-            rm -rf "$BACKUP"
-            /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
-            /usr/bin/open "$TARGET"
-        else
-            rm -rf "$TARGET"
-            if [ -e "$BACKUP" ]; then
-                mv "$BACKUP" "$TARGET"
-                /usr/bin/open "$TARGET"
-            fi
+        # Stage on the target volume while the previous app remains in place.
+        SWAP_DIR=$(/usr/bin/mktemp -d "${TARGET%/*}/.piko-update.XXXXXX") || {
+            /usr/bin/open "$CURRENT"
+            exit 1
+        }
+        BACKUP="$SWAP_DIR/previous.app"
+        REPLACEMENT="$SWAP_DIR/replacement.app"
+        if ! mv "$STAGED" "$REPLACEMENT"; then
+            /usr/bin/open "$CURRENT"
             exit 1
         fi
+        if [ -e "$TARGET" ] && ! mv "$TARGET" "$BACKUP"; then
+            /usr/bin/open "$CURRENT"
+            exit 1
+        fi
+
+        if mv "$REPLACEMENT" "$TARGET"; then
+            /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+            if /usr/bin/open "$TARGET"; then
+                rm -rf "$BACKUP"
+                exit 0
+            fi
+            mv "$TARGET" "$REPLACEMENT"
+        fi
+
+        if [ -e "$BACKUP" ]; then
+            if [ ! -e "$TARGET" ] && mv "$BACKUP" "$TARGET"; then
+                /usr/bin/open "$TARGET"
+            else
+                /usr/bin/open -R "$BACKUP"
+            fi
+        else
+            /usr/bin/open "$CURRENT"
+        fi
+        exit 1
         """
 
         let process = Process()
@@ -783,7 +813,8 @@ final class AppUpdateService: ObservableObject {
             String(ProcessInfo.processInfo.processIdentifier),
             targetAppURL.path,
             stagedAppURL.path,
-            workDir.path
+            workDir.path,
+            currentAppURL.path
         ]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice

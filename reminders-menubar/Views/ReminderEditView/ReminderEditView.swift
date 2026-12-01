@@ -32,6 +32,7 @@ struct ReminderEditView: View {
     @State private var recurrence: RmbRecurrenceOption
 
     @State private var showingRemoveAlert = false
+    @State private var writeError: String?
 
     private let initialHasDate: Bool
     private let initialStartDate: Date
@@ -39,6 +40,7 @@ struct ReminderEditView: View {
     private let initialRecurrence: RmbRecurrenceOption
     private let initialHasTimeSlot: Bool
     private let initialSlotStartMinute: Int
+    private let initialSlotDurationMinutes: Int
     private let initialReminderHasDueDate: Bool
     private let initialReminderHasTime: Bool
 
@@ -129,6 +131,7 @@ struct ReminderEditView: View {
             _slotDurationMinutes = State(initialValue: slot.durationMinutes)
             self.initialHasTimeSlot = true
             self.initialSlotStartMinute = slot.startMinute
+            self.initialSlotDurationMinutes = slot.durationMinutes
         } else {
             let curHour = Calendar.current.component(.hour, from: Date())
             let defaultStart = max(7, min(21, curHour + 1)) * 60
@@ -137,11 +140,12 @@ struct ReminderEditView: View {
             _slotDurationMinutes = State(initialValue: 60)
             self.initialHasTimeSlot = false
             self.initialSlotStartMinute = defaultStart
+            self.initialSlotDurationMinutes = 60
         }
     }
 
     private var editableCalendars: [EKCalendar] {
-        var result = pinnedStore.syncedCalendars
+        var result = pinnedStore.writableSyncedCalendars
         if case .edit(let reminder, _) = mode,
            let current = reminder.calendar,
            !result.contains(where: { $0.calendarIdentifier == current.calendarIdentifier }) {
@@ -158,7 +162,7 @@ struct ReminderEditView: View {
         _title = State(initialValue: "")
         _notes = State(initialValue: "")
         _priority = State(initialValue: .none)
-        _selectedCalendar = State(initialValue: PinnedRemindersStore.shared.defaultSavingCalendar ?? RemindersService.shared.getDefaultCalendar())
+        _selectedCalendar = State(initialValue: PinnedRemindersStore.shared.defaultSavingCalendar)
         _recurrence = State(initialValue: .none)
         _hasDate = State(initialValue: false)
         _startDate = State(initialValue: today)
@@ -179,6 +183,7 @@ struct ReminderEditView: View {
         _slotDurationMinutes = State(initialValue: 60)
         self.initialHasTimeSlot = false
         self.initialSlotStartMinute = defaultStart
+        self.initialSlotDurationMinutes = 60
     }
 
     var body: some View {
@@ -261,6 +266,15 @@ struct ReminderEditView: View {
 
             Divider().opacity(0.4)
 
+            if let writeError {
+                Text(writeError)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+            }
+
             // Bottom Action Bar
             HStack(spacing: 8) {
                 if case .edit(let reminder, _) = mode {
@@ -285,8 +299,12 @@ struct ReminderEditView: View {
                             title: Text("删除此任务？"),
                             message: Text("将从 Apple 提醒事项中永久移除「\(reminder.title ?? "")」。"),
                             primaryButton: .destructive(Text("删除")) {
-                                pinnedStore.removeItem(reminder)
-                                isPresented = false
+                                do {
+                                    try pinnedStore.removeItem(reminder)
+                                    isPresented = false
+                                } catch {
+                                    writeError = "无法删除任务。\(error.localizedDescription)"
+                                }
                             },
                             secondaryButton: .cancel(Text("取消"))
                         )
@@ -298,7 +316,7 @@ struct ReminderEditView: View {
                             title: title.isEmpty ? (reminder.title ?? "") : title
                         )
                         isPresented = false
-                        PinnedPanelController.shared.snapPomodoroToTopRightCorner()
+                        PinnedPanelController.shared.snapPomodoroToTopRightCorner(afterDismissingSheet: true)
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "timer")
@@ -337,13 +355,10 @@ struct ReminderEditView: View {
         .onAppear {
             if isCreateMode, selectedCalendar == nil {
                 selectedCalendar = pinnedStore.defaultSavingCalendar
-                    ?? RemindersService.shared.getDefaultCalendar()
-                    ?? editableCalendars.first
             }
-            PinnedPanelController.shared.focusAttachedSheetIfNeeded()
-        }
-        .onDisappear {
-            PinnedPanelController.shared.handleAttachedSheetDismissed()
+            DispatchQueue.main.async {
+                PinnedPanelController.shared.focusAttachedSheetIfNeeded()
+            }
         }
     }
 
@@ -725,7 +740,6 @@ struct ReminderEditView: View {
         draft.title = trimmed
         draft.notes = notes
         draft.priority = priority
-        draft.calendar = selectedCalendar ?? pinnedStore.defaultSavingCalendar ?? RemindersService.shared.getDefaultCalendar()
         draft.hasDateChanges = dateChanged
         draft.hasRecurrenceChanges = recurrenceChanged
         draft.recurrence = finalRecurrence
@@ -733,40 +747,44 @@ struct ReminderEditView: View {
         draft.hasTime = resolvedHasTime
         draft.date = resolvedDueDate
 
-        pinnedStore.invalidateInFlightRefresh()
-
-        let targetId: String
-        switch mode {
-        case .create:
-            guard let cal = draft.calendar else { return }
-            let created = RemindersService.shared.createNew(with: draft, in: cal)
-            targetId = created.calendarItemIdentifier
-        case .edit(let reminder, _):
-            reminder.update(with: draft)
-            guard RemindersService.shared.save(reminder: reminder) else { return }
-            targetId = reminder.calendarItemIdentifier
+        let savedReminder: EKReminder
+        do {
+            switch mode {
+            case .create:
+                let target: EKCalendar?
+                if let selectedId = selectedCalendar?.calendarIdentifier {
+                    target = pinnedStore.writableSyncedCalendars.first { $0.calendarIdentifier == selectedId }
+                } else {
+                    target = pinnedStore.defaultSavingCalendar
+                }
+                guard let target else { throw ReminderWriteError.noWritableList }
+                savedReminder = try RemindersService.shared.createNew(with: draft, in: target)
+            case .edit(let reminder, _):
+                if let selectedCalendar, selectedCalendar.calendarIdentifier != reminder.calendar?.calendarIdentifier {
+                    guard let target = pinnedStore.writableSyncedCalendars.first(where: {
+                        $0.calendarIdentifier == selectedCalendar.calendarIdentifier
+                    }) else { throw ReminderWriteError.noWritableList }
+                    draft.calendar = target
+                }
+                reminder.update(with: draft)
+                try RemindersService.shared.save(reminder: reminder)
+                savedReminder = reminder
+            }
+        } catch {
+            writeError = "无法保存任务。\(error.localizedDescription)"
+            return
         }
 
-        if hasDate {
-            pinnedStore.setDaySpan(
-                for: targetId,
-                startDate: startDate,
+        pinnedStore.invalidateInFlightRefresh()
+        let durationChanged = hasDate && hasTimeSlot && slotDurationMinutes != initialSlotDurationMinutes
+        if dateChanged || durationChanged {
+            let slot = hasTimeSlot ? DayTimeSlot(startMinute: slotStartMinute, durationMinutes: slotDurationMinutes) : nil
+            pinnedStore.recordEditedSchedule(
+                for: savedReminder,
+                startDate: hasDate ? startDate : nil,
                 spanDays: finalSpan,
-                syncReminderDueDate: false
+                slot: slot
             )
-            if hasTimeSlot {
-                pinnedStore.setTimeSlot(
-                    for: targetId,
-                    on: startDate,
-                    startMinute: slotStartMinute,
-                    durationMinutes: slotDurationMinutes,
-                    syncReminderDueDate: false
-                )
-            } else {
-                pinnedStore.clearTimeSlot(for: targetId, on: startDate)
-            }
-        } else {
-            pinnedStore.unscheduleCompletely(for: targetId)
         }
 
         NotificationCenter.default.post(name: .remindersDataShouldUpdate, object: nil)

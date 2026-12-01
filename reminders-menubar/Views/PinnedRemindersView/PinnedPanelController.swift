@@ -201,6 +201,7 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
     private var miniPanel: PinnedFloatingPanel?
     private var hasScheduledMiniPrewarm = false
     private var pendingMainPanelRecreation = false
+    private weak var pendingPomodoroSheetHost: PinnedFloatingPanel?
 
     private var expandedCardFrameBeforeSpecialMode: NSRect?
     private var customMiniListSize = NSSize(width: miniWidth, height: miniDefaultListHeight)
@@ -308,7 +309,6 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         clampPanelsToVisibleScreens()
 
         guard PinnedRemindersStore.shared.isPanelVisible else { return }
-        let activePanel = isCornerMiniMode ? miniPanel : mainPanel
         guard let panel = activePanel, panel.isVisible, !panel.isMiniaturized else { return }
 
         // If the user already clicked and recovered focus before this settle timer fired, avoid interrupting input.
@@ -609,6 +609,10 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         (mainPanel?.isVisible == true) || (miniPanel?.isVisible == true)
     }
 
+    private var activePanel: PinnedFloatingPanel? {
+        isCornerMiniMode ? miniPanel : mainPanel
+    }
+
     var isVisiblePanelInForeground: Bool {
         if isCornerMiniMode {
             guard let miniPanel, miniPanel.isVisible else { return false }
@@ -690,29 +694,22 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         UserPreferences.shared.isBoardAlwaysOnTop.toggle()
     }
 
-    func focusAttachedSheetIfNeeded() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let hostPanel = self.isCornerMiniMode ? self.miniPanel : self.mainPanel
-            guard let sheet = hostPanel?.attachedSheet else { return }
+    @discardableResult
+    func focusAttachedSheetIfNeeded() -> Bool {
+        guard var sheet = activePanel?.attachedSheet else { return false }
+        while let child = sheet.attachedSheet {
+            sheet = child
+        }
+        if NSApp.isHidden {
+            NSApp.unhide(nil)
+        }
+        if sheet.isVisible {
             if !NSApp.isActive {
                 NSApp.activate(ignoringOtherApps: true)
             }
             sheet.makeKeyAndOrderFront(nil)
         }
-    }
-
-    func handleAttachedSheetDismissed() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if self.pendingMainPanelRecreation, self.mainPanel?.attachedSheet == nil {
-                self.syncWindowLevelFromPreferences()
-                return
-            }
-            let hostPanel = self.isCornerMiniMode ? self.miniPanel : self.mainPanel
-            guard let hostPanel, hostPanel.isVisible, hostPanel.attachedSheet == nil else { return }
-            hostPanel.makeKey()
-        }
+        return true
     }
 
     func syncWindowLevelFromPreferences() {
@@ -824,6 +821,7 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
     private var suppressNextCollapseAnimation = false
 
     func resetDefaultBoardSize() {
+        guard !focusAttachedSheetIfNeeded() else { return }
         modeTransitionToken += 1
         frameAnimationToken += 1
         resetLayerImmediately(of: mainPanel)
@@ -891,6 +889,7 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
     // MARK: - Unified Top-Right Corner Mini Window Mode
 
     func enterCornerMiniMode(tab: BoardTab? = nil) {
+        guard !focusAttachedSheetIfNeeded() else { return }
         let targetTab = tab ?? PinnedRemindersStore.shared.activeTab
         let previousMainPanel = mainPanel
         let shouldAnimateFromMain = !isCornerMiniMode && (previousMainPanel?.isVisible == true)
@@ -945,11 +944,16 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
         )
     }
 
-    func snapPomodoroToTopRightCorner() {
+    func snapPomodoroToTopRightCorner(afterDismissingSheet: Bool = false) {
+        if afterDismissingSheet, let activePanel, activePanel.attachedSheet != nil {
+            pendingPomodoroSheetHost = activePanel
+            return
+        }
         enterCornerMiniMode(tab: .pomodoro)
     }
 
     func snapMiniWindowToTopRightCorner() {
+        guard !focusAttachedSheetIfNeeded() else { return }
         guard isCornerMiniMode, let miniPanel else {
             enterCornerMiniMode(tab: PinnedRemindersStore.shared.activeTab)
             return
@@ -972,6 +976,7 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
     }
 
     func switchCornerMiniTab(_ tab: BoardTab) {
+        guard !focusAttachedSheetIfNeeded() else { return }
         let previousTab = PinnedRemindersStore.shared.activeTab
         if previousTab == .notes && tab != .notes {
             miniPanel?.makeFirstResponder(nil)
@@ -1025,6 +1030,7 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
     }
 
     func exitCornerMiniMode(targetTab: BoardTab? = nil) {
+        guard !focusAttachedSheetIfNeeded() else { return }
         let resolvedTab = targetTab ?? PinnedRemindersStore.shared.activeTab
         let outgoingMini = miniPanel
         let shouldAnimateFromMini = (outgoingMini?.isVisible == true)
@@ -1249,6 +1255,22 @@ final class PinnedPanelController: NSObject, NSWindowDelegate, ObservableObject 
     }
 
     // MARK: - NSWindowDelegate
+
+    func windowDidEndSheet(_ notification: Notification) {
+        guard let hostPanel = notification.object as? PinnedFloatingPanel else { return }
+        DispatchQueue.main.async { [weak self, weak hostPanel] in
+            guard let self, let hostPanel, hostPanel.attachedSheet == nil else { return }
+            if self.pendingMainPanelRecreation, hostPanel === self.mainPanel {
+                self.syncWindowLevelFromPreferences()
+            } else if hostPanel === self.activePanel, hostPanel.isVisible {
+                hostPanel.makeKey()
+            }
+            if self.pendingPomodoroSheetHost === hostPanel {
+                self.pendingPomodoroSheetHost = nil
+                self.snapPomodoroToTopRightCorner()
+            }
+        }
+    }
 
     func windowDidMove(_ notification: Notification) {
         guard !isProgrammaticFrameUpdate else { return }

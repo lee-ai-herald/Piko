@@ -3,9 +3,11 @@ import SwiftUI
 
 @MainActor
 final class QuickNotesStore: ObservableObject {
-    static let shared = QuickNotesStore()
+    static let shared = QuickNotesStore(baseDirectory: AppStoragePaths.applicationSupportDirectory)
 
     @Published private(set) var notes: [QuickNoteItem] = []
+    @Published private(set) var loadError: String?
+    @Published private(set) var saveError: String?
     @Published var selectedNoteId: UUID?
     @Published var lastCopiedNoteId: UUID?
 
@@ -14,8 +16,9 @@ final class QuickNotesStore: ObservableObject {
     private(set) var lastEditOriginByNoteId: [UUID: UUID] = [:]
 
     private var copiedToastWork: DispatchWorkItem?
-    private var pendingSaveWork: DispatchWorkItem?
-    private var hasPendingSave = false
+    private var pendingSave: Task<Void, Never>?
+    private var unsavedRevision: UUID?
+    private var deletedImages: Set<String> = []
     private var editorFlushHandlers: [UUID: () -> Void] = [:]
     private let ioQueue = DispatchQueue(label: "piko.notes.io", qos: .utility)
     private let notesFileURL: URL
@@ -23,22 +26,23 @@ final class QuickNotesStore: ObservableObject {
     private let imageCache = NSCache<NSString, NSImage>()
     private static let maxImageEdgePixels: CGFloat = 2400
 
-    private init() {
-        let baseDir = AppStoragePaths.applicationSupportDirectory
-        self.notesFileURL = baseDir.appendingPathComponent("quick_notes.json")
-        let imgDir = baseDir.appendingPathComponent("NoteImages", isDirectory: true)
+    init(baseDirectory: URL) {
+        self.notesFileURL = baseDirectory.appendingPathComponent("quick_notes.json")
+        let imgDir = baseDirectory.appendingPathComponent("NoteImages", isDirectory: true)
         try? FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
         self.imagesDirectory = imgDir
         self.imageCache.countLimit = 60
         loadFromDisk()
-        cleanupOrphanedImagesAsync()
-        selectedNoteId = sortedNotes.first?.id
     }
 
     var sortedNotes: [QuickNoteItem] {
         notes.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned {
                 return lhs.isPinned && !rhs.isPinned
+            }
+            if lhs.manualOrder != rhs.manualOrder {
+                if let left = lhs.manualOrder, let right = rhs.manualOrder { return left < right }
+                return lhs.manualOrder == nil
             }
             return lhs.updatedAt > rhs.updatedAt
         }
@@ -56,16 +60,48 @@ final class QuickNotesStore: ObservableObject {
         title: String = "",
         content: String = "",
         colorTag: NoteColorTag? = nil
-    ) -> QuickNoteItem {
+    ) -> QuickNoteItem? {
+        guard loadError == nil else { return nil }
         let note = QuickNoteItem(
             title: title,
             content: content,
             colorTag: colorTag ?? UserPreferences.shared.defaultNoteColorTag
         )
-        notes.insert(note, at: 0)
+        if notes.contains(where: { $0.manualOrder != nil }) {
+            applyManualOrder([note] + sortedNotes)
+        } else {
+            notes.insert(note, at: 0)
+        }
         selectedNoteId = note.id
         scheduleSave(immediate: true)
         return note
+    }
+
+    func moveNote(_ id: UUID, relativeTo target: UUID, after: Bool) {
+        var ordered = sortedNotes
+        guard id != target,
+              let from = ordered.firstIndex(where: { $0.id == id }),
+              let to = ordered.firstIndex(where: { $0.id == target }) else { return }
+        var moved = ordered.remove(at: from)
+        let insertAt = to - (from < to ? 1 : 0) + (after ? 1 : 0)
+        guard insertAt != from else { return }
+        // Crossing into a pin group adopts its status. Either status fits at the boundary.
+        if insertAt < ordered.count && ordered[insertAt].isPinned {
+            moved.isPinned = true
+        } else if insertAt > 0 && !ordered[insertAt - 1].isPinned {
+            moved.isPinned = false
+        }
+        ordered.insert(moved, at: insertAt)
+        applyManualOrder(ordered)
+        scheduleSave(immediate: true)
+    }
+
+    private func applyManualOrder(_ ordered: [QuickNoteItem]) {
+        notes = ordered.enumerated().map { index, note in
+            var ranked = note
+            ranked.manualOrder = index
+            return ranked
+        }
     }
 
     func updateNote(
@@ -130,12 +166,8 @@ final class QuickNotesStore: ObservableObject {
         if selectedNoteId == id {
             selectedNoteId = sortedNotes.first?.id
         }
+        deletedImages.formUnion(removedImages)
         scheduleSave(immediate: true)
-        if !removedImages.isEmpty {
-            let stillReferenced = Set(notes.flatMap(\.imageFileNames))
-            let unreferenced = removedImages.filter { !stillReferenced.contains($0) }
-            removeImageFilesAsync(unreferenced)
-        }
     }
 
     // MARK: - Inline Note Images
@@ -188,29 +220,20 @@ final class QuickNotesStore: ObservableObject {
         return (fileName, displayImage)
     }
 
-    private func removeImageFilesAsync(_ fileNames: [String]) {
-        guard !fileNames.isEmpty else { return }
-        for name in fileNames {
-            imageCache.removeObject(forKey: name as NSString)
-        }
-        let urls = fileNames.map { imageURL(for: $0) }
-        ioQueue.async {
-            for url in urls {
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
-    }
-
     private func cleanupOrphanedImagesAsync() {
         let referenced = Set(notes.flatMap(\.imageFileNames))
         let imgDir = imagesDirectory
         ioQueue.async {
             let fm = FileManager.default
             guard let files = try? fm.contentsOfDirectory(at: imgDir, includingPropertiesForKeys: nil) else { return }
-            for file in files where !referenced.contains(file.lastPathComponent) {
+            for file in files where Self.isManagedImage(file.lastPathComponent) && !referenced.contains(file.lastPathComponent) {
                 try? fm.removeItem(at: file)
             }
         }
+    }
+
+    nonisolated private static func isManagedImage(_ name: String) -> Bool {
+        name.hasSuffix(".png") && UUID(uuidString: String(name.dropLast(4))) != nil
     }
 
     nonisolated private static func prepareImageForStorage(
@@ -320,14 +343,13 @@ final class QuickNotesStore: ObservableObject {
 
     func flushPendingSave() {
         flushActiveEditors()
-        guard hasPendingSave else { return }
-        pendingSaveWork?.cancel()
-        pendingSaveWork = nil
-        hasPendingSave = false
-        let snapshot = notes
-        let url = notesFileURL
-        ioQueue.sync {
-            Self.writeNotes(snapshot, to: url)
+        pendingSave?.cancel()
+        pendingSave = nil
+        if let revision = unsavedRevision {
+            persist(revision, synchronously: true)
+        } else {
+            // A queued image encoding job can outlive the text debounce.
+            ioQueue.sync {}
         }
     }
 
@@ -351,37 +373,68 @@ final class QuickNotesStore: ObservableObject {
 
     // MARK: - Persistence
 
+    func retryLoad() {
+        if loadError != nil { loadFromDisk() }
+    }
+
     private func loadFromDisk() {
-        guard let data = try? Data(contentsOf: notesFileURL),
-              let decoded = try? JSONDecoder().decode([QuickNoteItem].self, from: data) else {
+        do {
+            let data = try Data(contentsOf: notesFileURL)
+            notes = try JSONDecoder().decode([QuickNoteItem].self, from: data)
+            cleanupOrphanedImagesAsync()
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            // First launch has no index. Its absence cannot prove existing images are orphans.
+        } catch {
+            loadError = error.localizedDescription
             return
         }
-        notes = decoded
+        loadError = nil
+        selectedNoteId = sortedNotes.first?.id
     }
 
     private func scheduleSave(immediate: Bool) {
-        pendingSaveWork?.cancel()
-        hasPendingSave = true
-        let delay: TimeInterval = immediate ? 0.05 : 0.40
-        var work: DispatchWorkItem!
-        work = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.pendingSaveWork === work else { return }
-                self.pendingSaveWork = nil
-                self.hasPendingSave = false
-                let snapshot = self.notes
-                let url = self.notesFileURL
-                self.ioQueue.async {
-                    Self.writeNotes(snapshot, to: url)
-                }
-            }
+        pendingSave?.cancel()
+        let revision = UUID()
+        unsavedRevision = revision
+        pendingSave = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: immediate ? 50_000_000 : 400_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingSave = nil
+            self.persist(revision, synchronously: false)
         }
-        pendingSaveWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    nonisolated private static func writeNotes(_ snapshot: [QuickNoteItem], to url: URL) {
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? data.write(to: url, options: .atomic)
+    private func persist(_ revision: UUID, synchronously: Bool) {
+        let snapshot = notes
+        let removed = deletedImages
+        let urls = removed.subtracting(snapshot.flatMap(\.imageFileNames))
+            .filter(Self.isManagedImage).map { imageURL(for: $0) }
+        let url = notesFileURL
+        let write: @Sendable () -> String? = {
+            do {
+                try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+                for image in urls { try? FileManager.default.removeItem(at: image) }
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        if synchronously {
+            didSave(revision, error: ioQueue.sync(execute: write))
+        } else {
+            ioQueue.async { [weak self] in
+                let error = write()
+                Task { @MainActor in self?.didSave(revision, error: error) }
+            }
+        }
+    }
+
+    private func didSave(_ revision: UUID, error: String?) {
+        guard revision == unsavedRevision else { return }
+        if saveError != error { saveError = error }
+        if error == nil {
+            unsavedRevision = nil
+            deletedImages.removeAll()
+        }
     }
 }

@@ -28,7 +28,9 @@ struct QuickNotesView: View {
 
     var body: some View {
         GeometryReader { geo in
-            if geo.size.width >= 520 {
+            if let error = store.loadError {
+                NotesLoadErrorView(message: error, retry: store.retryLoad)
+            } else if geo.size.width >= 520 {
                 let sidebarWidth = max(210, min(268, geo.size.width * 0.34))
                 HStack(spacing: 0) {
                     noteListSidebar(isCompactMode: false)
@@ -52,6 +54,11 @@ struct QuickNotesView: View {
                 } else {
                     noteListSidebar(isCompactMode: true)
                 }
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let message = store.saveError {
+                NotesSaveErrorView(message: message, retry: store.flushPendingSave)
             }
         }
         .onAppear {
@@ -112,7 +119,7 @@ struct QuickNotesView: View {
                 Button {
                     searchText = ""
                     showPinnedOnly = false
-                    let created = store.createNote()
+                    guard let created = store.createNote() else { return }
                     store.selectedNoteId = created.id
                     if isCompactMode {
                         compactShowingEditor = true
@@ -210,7 +217,7 @@ struct QuickNotesView: View {
                 .frame(maxWidth: 260)
 
             Button {
-                let created = store.createNote()
+                guard let created = store.createNote() else { return }
                 store.selectedNoteId = created.id
             } label: {
                 HStack(spacing: 5) {
@@ -234,6 +241,35 @@ struct QuickNotesView: View {
     }
 }
 
+private struct NotesSaveErrorView: View {
+    let message: String
+    let retry: () -> Void
+
+    var body: some View {
+        HStack {
+            Text("随笔尚未保存").help(message)
+            Button("重试", action: retry)
+        }
+        .font(.caption)
+        .padding(5)
+    }
+}
+
+private struct NotesLoadErrorView: View {
+    let message: String
+    let retry: () -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text("随笔文件读取失败").font(.headline)
+            Text(message).font(.caption).foregroundColor(.secondary)
+            Button("重新读取", action: retry)
+        }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 // MARK: - Sidebar Note Card Row
 
 @MainActor
@@ -244,6 +280,8 @@ private struct QuickNoteCardRow: View {
 
     @ObservedObject private var store = QuickNotesStore.shared
     @State private var isHovered = false
+    @State private var rowHeight: CGFloat = 0
+    @State private var dropAfter: Bool?
 
     private var isJustCopied: Bool {
         store.lastCopiedNoteId == note.id
@@ -402,6 +440,62 @@ private struct QuickNoteCardRow: View {
                 store.deleteNote(id: note.id)
             }
         }
+        .background(GeometryReader { proxy in
+            Color.clear
+                .onAppear { rowHeight = proxy.size.height }
+                .onChange(of: proxy.size.height) { rowHeight = $0 }
+        })
+        .overlay(alignment: dropAfter == true ? .bottom : .top) {
+            if dropAfter != nil {
+                Capsule().fill(Color.accentColor).frame(height: 2).allowsHitTesting(false)
+            }
+        }
+        .onDrag { NoteCardDrop.provider(for: note.id) }
+        .onDrop(of: [NoteCardDrop.type], delegate: NoteCardDrop(
+            target: note.id, height: rowHeight, dropAfter: $dropAfter, store: store
+        ))
+        .help("拖到另一张卡片的上半部或下半部排序。拖入置顶区可置顶")
+    }
+}
+
+private struct NoteCardDrop: DropDelegate {
+    static let type = UTType(exportedAs: "br.com.damascenorafael.reminders-menubar.note-card")
+    let target: UUID
+    let height: CGFloat
+    @Binding var dropAfter: Bool?
+    let store: QuickNotesStore
+
+    static func provider(for id: UUID) -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .ownProcess) { completion in
+            completion(Data(id.uuidString.utf8), nil)
+            return nil
+        }
+        return provider
+    }
+
+    func dropEntered(info: DropInfo) {
+        dropAfter = info.location.y >= height / 2
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        dropAfter = info.location.y >= height / 2
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        dropAfter = nil
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dropAfter = nil
+        guard let provider = info.itemProviders(for: [Self.type]).first else { return false }
+        let after = info.location.y >= height / 2
+        provider.loadDataRepresentation(forTypeIdentifier: Self.type.identifier) { data, _ in
+            guard let data, let id = UUID(uuidString: String(decoding: data, as: UTF8.self)) else { return }
+            Task { @MainActor in store.moveNote(id, relativeTo: target, after: after) }
+        }
+        return true
     }
 }
 
@@ -1605,7 +1699,9 @@ struct MiniQuickNotesView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if isShowingList || activeNote == nil {
+            if let error = store.loadError {
+                NotesLoadErrorView(message: error, retry: store.retryLoad)
+            } else if isShowingList || activeNote == nil {
                 miniListView
             } else if let note = activeNote {
                 NoteEditorPane(
@@ -1617,12 +1713,17 @@ struct MiniQuickNotesView: View {
                     },
                     onCreateNote: {
                         searchText = ""
-                        let created = store.createNote()
+                        guard let created = store.createNote() else { return }
                         store.selectedNoteId = created.id
                         isShowingList = false
                     }
                 )
                 .id(note.id)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let message = store.saveError {
+                NotesSaveErrorView(message: message, retry: store.flushPendingSave)
             }
         }
         .onAppear {
@@ -1664,7 +1765,7 @@ struct MiniQuickNotesView: View {
 
                 Button {
                     searchText = ""
-                    let created = store.createNote()
+                    guard let created = store.createNote() else { return }
                     store.selectedNoteId = created.id
                     isShowingList = false
                 } label: {
@@ -1697,7 +1798,7 @@ struct MiniQuickNotesView: View {
                         .font(.system(size: 12.5, weight: .medium))
                     if searchText.isEmpty {
                         Button {
-                            let created = store.createNote()
+                            guard let created = store.createNote() else { return }
                             store.selectedNoteId = created.id
                             isShowingList = false
                         } label: {

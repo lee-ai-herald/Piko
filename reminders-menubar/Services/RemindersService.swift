@@ -1,5 +1,24 @@
 import EventKit
 
+enum ReminderWriteError: LocalizedError {
+    case noWritableList
+    case reminderUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .noWritableList:
+            return "请先在同步设置中启用一个可编辑的 Apple 提醒事项列表。"
+        case .reminderUnavailable:
+            return "Apple 提醒事项中已无法访问这项任务。"
+        }
+    }
+}
+
+struct ReminderCompletion: Equatable {
+    let id: String
+    let date: Date
+}
+
 @MainActor
 class RemindersService {
     static let shared = RemindersService()
@@ -129,34 +148,29 @@ class RemindersService {
         }
     }
 
-    @discardableResult
-    func save(reminder: EKReminder) -> Bool {
+    func save(reminder: EKReminder) throws {
         do {
             try eventStore.save(reminder, commit: true)
-            return true
         } catch {
-            print("Error saving reminder:", error.localizedDescription)
-            return false
+            reminder.rollback()
+            throw error
         }
     }
 
-    @discardableResult
-    func createNew(with rmbReminder: RmbReminder, in calendar: EKCalendar) -> EKReminder {
+    func createNew(with rmbReminder: RmbReminder, in calendar: EKCalendar) throws -> EKReminder {
         let newReminder = EKReminder(eventStore: eventStore)
         newReminder.update(with: rmbReminder)
         newReminder.calendar = calendar
-        save(reminder: newReminder)
+        try save(reminder: newReminder)
         return newReminder
     }
 
-    @discardableResult
     func createQuickReminder(
         title: String,
         notes: String? = nil,
         dueDate: Date? = nil,
-        in targetCalendar: EKCalendar? = nil
-    ) -> EKReminder? {
-        guard let calendar = targetCalendar ?? getDefaultCalendar() else { return nil }
+        in calendar: EKCalendar
+    ) throws -> EKReminder {
         let reminder = EKReminder(eventStore: eventStore)
         reminder.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if let notes {
@@ -169,45 +183,103 @@ class RemindersService {
         if let dueDate {
             reminder.addDueDateAndAlarm(for: dueDate, withTime: false)
         }
-        guard save(reminder: reminder) else { return nil }
+        try save(reminder: reminder)
         return reminder
     }
 
-    func updateDeadline(for reminder: EKReminder, date: Date?, withTime: Bool = false) {
+    func updateDeadline(
+        for reminder: EKReminder,
+        date: Date?,
+        withTime: Bool = false,
+        clearRecurrence: Bool = false
+    ) throws {
+        if clearRecurrence {
+            reminder.removeAllRecurrenceRules()
+        }
         reminder.removeDueDateAndAlarms()
         if let date {
             reminder.addDueDateAndAlarm(for: date, withTime: withTime)
         }
-        save(reminder: reminder)
+        try save(reminder: reminder)
         NotificationCenter.default.post(name: .remindersDataShouldUpdate, object: nil)
     }
 
-    func complete(reminderItem: ReminderItem) {
-        reminderItem.reminder.isCompleted = true
-        if reminderItem.reminder.completionDate == nil {
-            reminderItem.reminder.completionDate = Date()
+    func clearDeadlineTime(for reminder: EKReminder) throws {
+        guard let dueDate = reminder.resolvedDueDate else { return }
+        if let dueAlarm = reminder.alarms?.first(where: { $0.absoluteDate == dueDate }) {
+            reminder.removeAlarm(dueAlarm)
         }
-        save(reminder: reminderItem.reminder)
-        for child in reminderItem.childReminders where !child.reminder.isCompleted {
-            child.reminder.isCompleted = true
-            save(reminder: child.reminder)
+        let allDay = dueDate.dateComponents(withTime: false)
+        if reminder.hasRecurrenceRules, reminder.startDateComponents == reminder.dueDateComponents {
+            reminder.startDateComponents = allDay
+        }
+        reminder.dueDateComponents = allDay
+        try save(reminder: reminder)
+        NotificationCenter.default.post(name: .remindersDataShouldUpdate, object: nil)
+    }
+
+    func complete(reminderItem: ReminderItem) throws -> [ReminderCompletion] {
+        try withCompletionStore { store in
+            guard let parent = store.calendarItem(withIdentifier: reminderItem.id) as? EKReminder else {
+                throw ReminderWriteError.reminderUnavailable
+            }
+            guard !parent.isCompleted else { return [] }
+
+            let children = reminderItem.childReminders.compactMap { item -> EKReminder? in
+                guard let child = store.calendarItem(withIdentifier: item.id) as? EKReminder,
+                      child.parentId == reminderItem.id, !child.isCompleted else { return nil }
+                return child
+            }
+            let date = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+            let reminders = children + [parent]
+            for reminder in reminders {
+                reminder.isCompleted = true
+                reminder.completionDate = date
+                try store.save(reminder, commit: false)
+            }
+            try store.commit()
+            return reminders.map { ReminderCompletion(id: $0.calendarItemIdentifier, date: $0.completionDate ?? date) }
         }
     }
 
-    func uncomplete(reminderItem: ReminderItem) {
-        reminderItem.reminder.isCompleted = false
-        reminderItem.reminder.completionDate = nil
-        save(reminder: reminderItem.reminder)
+    func uncomplete(reminderId: String, undoing completions: [ReminderCompletion]? = nil) throws {
+        try withCompletionStore { store in
+            guard let parent = store.calendarItem(withIdentifier: reminderId) as? EKReminder else {
+                throw ReminderWriteError.reminderUnavailable
+            }
+            let reminders: [EKReminder]
+            if let completions {
+                reminders = completions.compactMap { completion in
+                    guard let reminder = store.calendarItem(withIdentifier: completion.id) as? EKReminder,
+                          reminder.isCompleted, reminder.completionDate == completion.date else { return nil }
+                    return reminder
+                }
+            } else {
+                reminders = parent.isCompleted ? [parent] : []
+            }
+            guard !reminders.isEmpty else { return }
+
+            for reminder in reminders {
+                reminder.isCompleted = false
+                reminder.completionDate = nil
+                try store.save(reminder, commit: false)
+            }
+            try store.commit()
+        }
     }
 
-    @discardableResult
-    func remove(reminder: EKReminder) -> Bool {
+    private func withCompletionStore<T>(_ perform: (EKEventStore) throws -> T) throws -> T {
+        // A failed batch cannot leave edits pending in the store used by later saves or invalidate the board's objects.
+        let transactionStore = EKEventStore()
         do {
-            try eventStore.remove(reminder, commit: true)
-            return true
+            return try perform(transactionStore)
         } catch {
-            print("Error removing reminder:", error.localizedDescription)
-            return false
+            transactionStore.reset()
+            throw error
         }
+    }
+
+    func remove(reminder: EKReminder) throws {
+        try eventStore.remove(reminder, commit: true)
     }
 }

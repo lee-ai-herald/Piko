@@ -21,6 +21,16 @@ struct ClipboardHistoryView: View {
 
             Divider().opacity(0.5)
 
+            if store.historyStatus == .unavailable {
+                Text("历史文件读取失败，原文件已保留。本次记录仅保留到退出。恢复文件访问后重启 Piko 重试。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+            }
+
             if filteredItems.isEmpty {
                 emptyState
             } else {

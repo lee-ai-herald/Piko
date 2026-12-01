@@ -116,6 +116,36 @@ struct DayTimeSlot: Codable, Equatable {
     }
 }
 
+struct ReminderDeadline: Codable, Equatable {
+    private let components: DateComponents?
+
+    init(_ dueDateComponents: DateComponents?) {
+        components = dueDateComponents.map { due in
+            let hasTime = due.hour != nil
+            return DateComponents(
+                timeZone: hasTime ? due.timeZone : nil,
+                era: due.era ?? 1,
+                year: due.year,
+                month: due.month,
+                day: due.day,
+                hour: due.hour,
+                minute: hasTime ? due.minute ?? 0 : nil,
+                second: hasTime ? due.second ?? 0 : nil
+            )
+        }
+    }
+
+    var slotStartMinute: Int? {
+        guard let components, components.hour != nil else { return nil }
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = .current
+        guard let date = gregorian.date(from: components) else { return nil }
+        let time = Calendar.current.dateComponents([.hour, .minute], from: date)
+        let slot = DayTimeSlot(startMinute: (time.hour ?? 0) * 60 + (time.minute ?? 0))
+        return slot.startMinute
+    }
+}
+
 struct PinnedTaskSchedule: Codable, Equatable {
     var reminderId: String
     /// Start day of the multi-day occupancy span (`yyyy-MM-dd`), or `nil` if not placed on any day.
@@ -124,6 +154,8 @@ struct PinnedTaskSchedule: Codable, Equatable {
     var spanDays: Int
     /// Per-day hourly execution slots keyed by `yyyy-MM-dd`.
     var daySlots: [String: DayTimeSlot]
+    /// `nil` only when no Apple Reminders deadline has been recorded for this schedule yet.
+    var syncedDeadline: ReminderDeadline?
 
     init(
         reminderId: String,
@@ -143,6 +175,7 @@ struct PinnedTaskSchedule: Codable, Equatable {
         case startDateKey
         case spanDays
         case daySlots
+        case syncedDeadline
         case scheduledDateKey
         case startMinute
         case durationMinutes
@@ -151,6 +184,7 @@ struct PinnedTaskSchedule: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.reminderId = try container.decode(String.self, forKey: .reminderId)
+        self.syncedDeadline = try container.decodeIfPresent(ReminderDeadline.self, forKey: .syncedDeadline)
 
         if let slots = try container.decodeIfPresent([String: DayTimeSlot].self, forKey: .daySlots) {
             self.startDateKey = try container.decodeIfPresent(String.self, forKey: .startDateKey)
@@ -177,6 +211,7 @@ struct PinnedTaskSchedule: Codable, Equatable {
         try container.encodeIfPresent(startDateKey, forKey: .startDateKey)
         try container.encode(spanDays, forKey: .spanDays)
         try container.encode(daySlots, forKey: .daySlots)
+        try container.encodeIfPresent(syncedDeadline, forKey: .syncedDeadline)
     }
 
     var startDate: Date? {
@@ -187,6 +222,63 @@ struct PinnedTaskSchedule: Codable, Equatable {
     var endDate: Date? {
         guard let start = startDate else { return nil }
         return Calendar.current.date(byAdding: .day, value: max(0, spanDays - 1), to: start)
+    }
+
+    mutating func resizeDaySpan(startingAt newStart: Date, spanDays newSpan: Int) {
+        let cal = Calendar.current
+        let start = cal.startOfDay(for: newStart)
+        startDateKey = Self.dateKey(for: start)
+        spanDays = max(1, min(30, newSpan))
+        guard let end = endDate else { return }
+        daySlots = daySlots.filter { key, _ in
+            guard let day = Self.date(fromKey: key) else { return false }
+            return day >= start && day <= end
+        }
+    }
+
+    mutating func moveDaySpan(to newStart: Date) {
+        guard let oldStart = startDate else {
+            resizeDaySpan(startingAt: newStart, spanDays: 1)
+            return
+        }
+        let dayOffset = Self.dayDifference(from: oldStart, to: newStart)
+        guard dayOffset != 0 else { return }
+        let cal = Calendar.current
+        var movedSlots: [String: DayTimeSlot] = [:]
+        for (key, slot) in daySlots {
+            guard let oldDay = Self.date(fromKey: key),
+                  let newDay = cal.date(byAdding: .day, value: dayOffset, to: oldDay) else { continue }
+            movedSlots[Self.dateKey(for: newDay)] = slot
+        }
+        daySlots = movedSlots
+        resizeDaySpan(startingAt: newStart, spanDays: spanDays)
+    }
+
+    mutating func reconcileDeadline(_ deadline: ReminderDeadline, appleSchedule: PinnedTaskSchedule) {
+        defer { syncedDeadline = deadline }
+        // Older schedules have no saved baseline. Keep their local detail on the first refresh.
+        guard let previousDeadline = syncedDeadline, previousDeadline != deadline else { return }
+        guard let dueDate = appleSchedule.startDate, let dueDay = appleSchedule.startDateKey else {
+            startDateKey = nil
+            spanDays = 1
+            daySlots.removeAll()
+            return
+        }
+
+        let newStart = Calendar.current.date(byAdding: .day, value: 1 - spanDays, to: dueDate) ?? dueDate
+        moveDaySpan(to: newStart)
+        let endSlot = daySlots[dueDay]
+        let previousStart = previousDeadline.slotStartMinute
+        // An independently scheduled last-day block on a multi-day task stays on its own time.
+        guard spanDays == 1 || endSlot == nil || endSlot?.startMinute == previousStart else { return }
+        if let appleSlot = appleSchedule.daySlots[dueDay] {
+            daySlots[dueDay] = DayTimeSlot(
+                startMinute: appleSlot.startMinute,
+                durationMinutes: endSlot?.durationMinutes ?? appleSlot.durationMinutes
+            )
+        } else if previousStart != nil {
+            daySlots.removeValue(forKey: dueDay)
+        }
     }
 
     func covers(date: Date) -> Bool {

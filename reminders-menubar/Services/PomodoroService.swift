@@ -213,7 +213,7 @@ final class PomodoroService: ObservableObject {
     }
 
     func resetCurrentPhase() {
-        pause()
+        stopTimerOnly()
         let seconds = phase.defaultDurationMinutes * 60
         ticker.totalSeconds = seconds
         ticker.remainingSeconds = seconds
@@ -304,7 +304,8 @@ final class PomodoroService: ObservableObject {
     }
 
     private func syncWallClockTick() {
-        guard isRunning, let endDate = phaseEndDate else { return }
+        // On wake, wait for the sleep policy to run before crediting an elapsed timer.
+        guard sleepStartedAt == nil, isRunning, let endDate = phaseEndDate else { return }
         let remaining = Int(ceil(endDate.timeIntervalSinceNow))
         if remaining > 0 {
             if ticker.remainingSeconds != remaining {

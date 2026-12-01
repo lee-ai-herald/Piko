@@ -100,6 +100,7 @@ struct CornerMiniWindowView: View {
             )
             .preferredColorScheme(userPreferences.rmbColorScheme.colorScheme)
         }
+        .alert(item: panelController.isCornerMiniMode ? $pinnedStore.reminderActionError : .constant(nil)) { $0.alert }
     }
 
     @ViewBuilder
@@ -426,7 +427,7 @@ private struct MiniTaskChecklistView: View {
                     .onSubmit {
                         let title = quickAddText.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !title.isEmpty else { return }
-                        if pinnedStore.quickCreate(title: title) {
+                        if pinnedStore.quickCreate(title: title, reportsFailure: true) {
                             quickAddText = ""
                         }
                     }
@@ -804,7 +805,7 @@ private struct MiniTaskChecklistRow: View {
             }
             Divider()
             Button("删除任务", role: .destructive) {
-                pinnedStore.removeItem(reminderItem.reminder)
+                pinnedStore.removeItemFromBoard(reminderItem.reminder)
             }
         }
     }

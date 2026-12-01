@@ -2,21 +2,38 @@ import Cocoa
 import Combine
 import CryptoKit
 import ImageIO
+import os
+import OSLog
 import SwiftUI
 
 @MainActor
 final class ClipboardHistoryStore: ObservableObject {
     static let shared = ClipboardHistoryStore()
 
+    enum HistoryStatus {
+        case loading
+        case available
+        case unavailable
+    }
+
+    private struct CapturedImage: Sendable {
+        let item: ClipboardItem
+        let thumbnail: NSImage?
+        let generation: Int
+    }
+
     @Published private(set) var items: [ClipboardItem] = []
+    @Published private(set) var historyStatus: HistoryStatus = .loading
     @Published var lastCopiedItemId: UUID?
     @Published private(set) var thumbnailRevision: Int = 0
 
     private var timer: Timer?
     private var lastChangeCount: Int
     private var copiedToastWork: DispatchWorkItem?
-    private var pendingSaveWork: DispatchWorkItem?
+    private var pendingSaveTask: Task<Void, Never>?
     private var hasPendingSave = false
+    private var saveRevision = 0
+    private var pendingImageRemovals: Set<String> = []
     private var clearGeneration: Int = 0
     private var loadingThumbnails: Set<String> = []
     private var cancellables: Set<AnyCancellable> = []
@@ -25,6 +42,8 @@ final class ClipboardHistoryStore: ObservableObject {
     private let maxTextLength = 512_000
     private let maxRawImageBytes = 32 * 1024 * 1024
     private let ioQueue = DispatchQueue(label: "piko.clipboard.io", qos: .utility)
+    private let imageCaptureGroup = DispatchGroup()
+    private let completedImageCaptures = OSAllocatedUnfairLock(initialState: [CapturedImage]())
     private let thumbnailCache = NSCache<NSString, NSImage>()
 
     /// Standard macOS pasteboard markers for password managers, concealed/transient data, and remote Handoff.
@@ -40,13 +59,12 @@ final class ClipboardHistoryStore: ObservableObject {
     ]
     private static let promisedFileContentType = NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-content-type")
 
-    private let storageDirectory: URL
-    private let imagesDirectory: URL
+    private var imagesDirectory: URL
     private let historyFileURL: URL
+    nonisolated private static let logger = Logger(subsystem: AppConstants.mainBundleId, category: "ClipboardHistory")
 
     private init() {
         let baseDir = AppStoragePaths.applicationSupportDirectory
-        self.storageDirectory = baseDir
         let imgDir = baseDir.appendingPathComponent("ClipboardImages", isDirectory: true)
         try? FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
         self.imagesDirectory = imgDir
@@ -66,7 +84,7 @@ final class ClipboardHistoryStore: ObservableObject {
         startMonitoring()
     }
 
-    func startMonitoring() {
+    private func startMonitoring() {
         guard timer == nil else { return }
         let nextTimer = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -84,18 +102,23 @@ final class ClipboardHistoryStore: ObservableObject {
     }
 
     func flushPendingWrites() {
-        guard hasPendingSave else { return }
-        pendingSaveWork?.cancel()
-        pendingSaveWork = nil
-        hasPendingSave = false
-        let snapshot = items
-        let url = historyFileURL
-        ioQueue.sync {
-            Self.writeHistory(snapshot, to: url)
+        // Conversion submits results without waiting on the main actor, so they can be committed during quit.
+        imageCaptureGroup.wait()
+        applyCompletedImageCaptures()
+
+        if historyStatus == .unavailable {
+            let directory = imagesDirectory
+            ioQueue.sync { _ = try? FileManager.default.removeItem(at: directory) }
+            return
         }
+        guard hasPendingSave else { return }
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        persistHistory(synchronously: true)
     }
 
     private func checkPasteboard() {
+        guard timer != nil, historyStatus != .loading else { return }
         let pasteboard = NSPasteboard.general
         let currentCount = pasteboard.changeCount
         guard currentCount != lastChangeCount else { return }
@@ -174,8 +197,9 @@ final class ClipboardHistoryStore: ObservableObject {
     ) {
         let fileName = "\(UUID().uuidString).png"
         let fileURL = imagesDirectory.appendingPathComponent(fileName)
+        let completedCaptures = completedImageCaptures
 
-        ioQueue.async { [weak self] in
+        ioQueue.async(group: imageCaptureGroup) { [weak self] in
             let resolvedPNG: Data
             let width: Int
             let height: Int
@@ -202,41 +226,56 @@ final class ClipboardHistoryStore: ObservableObject {
                 return
             }
 
-            let thumb = Self.makeThumbnail(from: fileURL, maxPixelSize: 260)
+            let item = ClipboardItem(
+                kind: .image(fileName: fileName, width: width, height: height),
+                createdAt: captureDate,
+                isPinned: false,
+                sourceApp: sourceApp,
+                imageHash: digest
+            )
+            let capture = CapturedImage(
+                item: item,
+                thumbnail: Self.makeThumbnail(from: fileURL, maxPixelSize: 260),
+                generation: generation
+            )
+            completedCaptures.withLock { $0.append(capture) }
 
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                // Drop stale image if user cleared history while PNG conversion was in flight.
-                guard self.clearGeneration == generation else {
-                    self.ioQueue.async { try? FileManager.default.removeItem(at: fileURL) }
-                    return
-                }
-
-                // Deduplicate identical images by content hash, reusing existing image file & pin state.
-                if let existingIndex = self.items.firstIndex(where: { $0.imageHash == digest }) {
-                    let existing = self.items.remove(at: existingIndex)
-                    self.ioQueue.async { try? FileManager.default.removeItem(at: fileURL) }
-                    var refreshed = existing
-                    refreshed.createdAt = captureDate
-                    refreshed.sourceApp = sourceApp ?? existing.sourceApp
-                    self.insertChronologically(refreshed)
-                    self.trimAndPersist()
-                    return
-                }
-
-                if let thumb {
-                    self.thumbnailCache.setObject(thumb, forKey: fileName as NSString)
-                }
-                let item = ClipboardItem(
-                    kind: .image(fileName: fileName, width: width, height: height),
-                    createdAt: captureDate,
-                    isPinned: false,
-                    sourceApp: sourceApp,
-                    imageHash: digest
-                )
-                self.insertChronologically(item)
-                self.trimAndPersist()
+                self?.applyCompletedImageCaptures()
             }
+        }
+    }
+
+    private func applyCompletedImageCaptures() {
+        let captures = completedImageCaptures.withLock { pending in
+            let captured = pending
+            pending.removeAll()
+            return captured
+        }
+
+        for capture in captures {
+            let item = capture.item
+            // Clearing history takes precedence over conversions already underway.
+            guard capture.generation == clearGeneration else {
+                discardImageFileIfNeeded(for: item)
+                scheduleSave()
+                continue
+            }
+
+            // Deduplicate identical images by content hash, reusing existing image file and pin state.
+            if let index = items.firstIndex(where: { $0.imageHash == item.imageHash }) {
+                var refreshed = items.remove(at: index)
+                discardImageFileIfNeeded(for: item)
+                refreshed.createdAt = item.createdAt
+                refreshed.sourceApp = item.sourceApp ?? refreshed.sourceApp
+                insertChronologically(refreshed)
+            } else {
+                if case .image(let fileName, _, _) = item.kind, let thumbnail = capture.thumbnail {
+                    thumbnailCache.setObject(thumbnail, forKey: fileName as NSString)
+                }
+                insertChronologically(item)
+            }
+            trimAndPersist()
         }
     }
 
@@ -322,8 +361,9 @@ final class ClipboardHistoryStore: ObservableObject {
     }
 
     func delete(_ item: ClipboardItem) {
-        items.removeAll { $0.id == item.id }
-        removeImageFileIfNeeded(for: item)
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        let removed = items.remove(at: index)
+        discardImageFileIfNeeded(for: removed)
         scheduleSave()
     }
 
@@ -331,7 +371,7 @@ final class ClipboardHistoryStore: ObservableObject {
         clearGeneration += 1
         let removed = items.filter { !$0.isPinned }
         items.removeAll { !$0.isPinned }
-        removed.forEach { removeImageFileIfNeeded(for: $0) }
+        removed.forEach { discardImageFileIfNeeded(for: $0) }
         scheduleSave()
     }
 
@@ -358,7 +398,7 @@ final class ClipboardHistoryStore: ObservableObject {
             if case .image = item.kind {
                 imageCount += 1
                 if imageCount > maxImages {
-                    removeImageFileIfNeeded(for: item)
+                    discardImageFileIfNeeded(for: item)
                     continue
                 }
             }
@@ -367,7 +407,7 @@ final class ClipboardHistoryStore: ObservableObject {
             if unpinnedCount <= maxCount {
                 kept.append(item)
             } else {
-                removeImageFileIfNeeded(for: item)
+                discardImageFileIfNeeded(for: item)
             }
         }
 
@@ -375,9 +415,15 @@ final class ClipboardHistoryStore: ObservableObject {
         scheduleSave()
     }
 
-    private func removeImageFileIfNeeded(for item: ClipboardItem) {
-        if case .image(let fileName, _, _) = item.kind {
-            thumbnailCache.removeObject(forKey: fileName as NSString)
+    private func discardImageFileIfNeeded(for item: ClipboardItem) {
+        guard case .image(let fileName, _, _) = item.kind,
+              Self.isManagedImageFileName(fileName) else { return }
+        thumbnailCache.removeObject(forKey: fileName as NSString)
+
+        if historyStatus == .available {
+            // Keep images accessible to the on-disk index until its new snapshot is committed.
+            pendingImageRemovals.insert(fileName)
+        } else {
             let fileURL = imagesDirectory.appendingPathComponent(fileName)
             ioQueue.async {
                 try? FileManager.default.removeItem(at: fileURL)
@@ -385,68 +431,125 @@ final class ClipboardHistoryStore: ObservableObject {
         }
     }
 
-    private func cleanupOrphanedImagesAsync() {
-        let referenced = Set(items.compactMap { item -> String? in
+    nonisolated private static func imageFileNames(in items: [ClipboardItem]) -> Set<String> {
+        Set(items.compactMap { item -> String? in
             if case .image(let fileName, _, _) = item.kind { return fileName }
             return nil
         })
-        let imgDir = imagesDirectory
-        ioQueue.async {
-            let fm = FileManager.default
-            guard let files = try? fm.contentsOfDirectory(at: imgDir, includingPropertiesForKeys: nil) else { return }
-            for file in files where !referenced.contains(file.lastPathComponent) {
-                try? fm.removeItem(at: file)
-            }
+    }
+
+    nonisolated private static func isManagedImageFileName(_ name: String) -> Bool {
+        guard name.utf8.count == 40, name.hasSuffix(".png") else { return false }
+        return UUID(uuidString: String(name.dropLast(4))) != nil
+    }
+
+    nonisolated private static func cleanupOrphanedImages(in directory: URL, referencedBy items: [ClipboardItem]) {
+        let referenced = imageFileNames(in: items)
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        for file in files {
+            let name = file.lastPathComponent
+            guard isManagedImageFileName(name), !referenced.contains(name) else { continue }
+            try? fm.removeItem(at: file)
         }
     }
 
     private func loadFromDiskAsync() {
         let url = historyFileURL
+        let directory = imagesDirectory
         ioQueue.async { [weak self] in
             let decoded: [ClipboardItem]
-            if let data = try? Data(contentsOf: url),
-               let loaded = try? JSONDecoder().decode([ClipboardItem].self, from: data) {
-                decoded = loaded
-            } else {
+            do {
+                let data = try Data(contentsOf: url)
+                decoded = try JSONDecoder().decode([ClipboardItem].self, from: data)
+                Self.cleanupOrphanedImages(in: directory, referencedBy: decoded)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
                 decoded = []
+            } catch {
+                // New captures must not overwrite an existing index that we could not read.
+                Self.logger.error("Could not load clipboard history: \(error.localizedDescription)")
+                let sessionDirectory = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("PikoClipboard-\(UUID().uuidString)", isDirectory: true)
+                try? FileManager.default.createDirectory(at: sessionDirectory, withIntermediateDirectories: true)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.imagesDirectory = sessionDirectory
+                    self.historyStatus = .unavailable
+                }
+                return
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.items.isEmpty {
-                    self.items = decoded
-                } else {
-                    let existingIds = Set(self.items.map(\.id))
-                    let merged = self.items + decoded.filter { !existingIds.contains($0.id) }
-                    self.items = merged
-                }
-                self.cleanupOrphanedImagesAsync()
+                self.items = decoded
+                self.historyStatus = .available
             }
         }
     }
 
     private func scheduleSave() {
-        pendingSaveWork?.cancel()
+        guard historyStatus == .available else { return }
+        pendingSaveTask?.cancel()
         hasPendingSave = true
-        var work: DispatchWorkItem!
-        work = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.pendingSaveWork === work else { return }
-                self.pendingSaveWork = nil
-                self.hasPendingSave = false
-                let snapshot = self.items
-                let url = self.historyFileURL
-                self.ioQueue.async {
-                    Self.writeHistory(snapshot, to: url)
+        saveRevision &+= 1
+        pendingSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            self.pendingSaveTask = nil
+            self.persistHistory(synchronously: false)
+        }
+    }
+
+    private func persistHistory(synchronously: Bool) {
+        let snapshot = items
+        let url = historyFileURL
+        let directory = imagesDirectory
+        let revision = saveRevision
+        let removals = pendingImageRemovals
+        let write: @Sendable () -> Set<String>? = {
+            Self.writeHistory(snapshot, to: url, imagesDirectory: directory, removing: removals)
+        }
+
+        if synchronously {
+            if let removed = ioQueue.sync(execute: write) {
+                finishSave(revision: revision, removing: removed)
+            }
+        } else {
+            ioQueue.async { [weak self] in
+                guard let removed = write() else { return }
+                Task { @MainActor [weak self] in
+                    self?.finishSave(revision: revision, removing: removed)
                 }
             }
         }
-        pendingSaveWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
-    nonisolated private static func writeHistory(_ snapshot: [ClipboardItem], to url: URL) {
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? data.write(to: url, options: .atomic)
+    private func finishSave(revision: Int, removing files: Set<String>) {
+        pendingImageRemovals.subtract(files)
+        if revision == saveRevision {
+            hasPendingSave = false
+        }
+    }
+
+    nonisolated private static func writeHistory(
+        _ snapshot: [ClipboardItem],
+        to url: URL,
+        imagesDirectory: URL,
+        removing files: Set<String>
+    ) -> Set<String>? {
+        do {
+            let data = try JSONEncoder().encode(snapshot)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            logger.error("Could not save clipboard history: \(error.localizedDescription)")
+            return nil
+        }
+
+        guard !files.isEmpty else { return [] }
+        let removed = files.subtracting(imageFileNames(in: snapshot))
+        for file in removed where isManagedImageFileName(file) {
+            try? FileManager.default.removeItem(at: imagesDirectory.appendingPathComponent(file))
+        }
+        return removed
     }
 
     nonisolated private static func makeThumbnail(from url: URL, maxPixelSize: CGFloat) -> NSImage? {

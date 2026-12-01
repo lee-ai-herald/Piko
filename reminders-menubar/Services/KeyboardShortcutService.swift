@@ -68,15 +68,21 @@ class KeyboardShortcutService: ObservableObject {
 
     func action(for shortcutName: KeyboardShortcuts.Name, action: @escaping () -> Void) {
         KeyboardShortcuts.removeHandler(for: shortcutName)
-        KeyboardShortcuts.onKeyDown(for: shortcutName) {
+        KeyboardShortcuts.onKeyDown(for: shortcutName) { [weak self] in
+            guard self?.shouldDispatch(shortcutName) == true else { return }
             action()
         }
         setEnabled(isEnabled(shortcutName), for: shortcutName)
     }
 
-    func reset(_ shortcutName: KeyboardShortcuts.Name) {
+    func reset(_ shortcutName: KeyboardShortcuts.Name) -> String? {
+        if let initialShortcut = shortcutName.initialShortcut,
+           let conflicting = conflictingTitle(for: initialShortcut, excluding: shortcutName) {
+            return conflicting
+        }
         KeyboardShortcuts.reset(shortcutName)
         setEnabled(isEnabled(shortcutName), for: shortcutName)
+        return nil
     }
 
     func conflictingTitle(
@@ -89,6 +95,16 @@ class KeyboardShortcutService: ObservableObject {
             }
         }
         return nil
+    }
+
+    private func shouldDispatch(_ currentName: KeyboardShortcuts.Name) -> Bool {
+        guard let shortcut = KeyboardShortcuts.getShortcut(for: currentName) else { return false }
+        let matches = KeyboardShortcuts.Name.allPikoActions.map(\.name).filter { name in
+            isEnabled(name) && KeyboardShortcuts.getShortcut(for: name) == shortcut
+        }
+        // Older saved settings can contain duplicates. Prefer the custom binding and leave both settings editable.
+        let preferred = matches.first { $0.initialShortcut != shortcut } ?? matches.first
+        return currentName == preferred
     }
 
     private func isEnabled(_ shortcutName: KeyboardShortcuts.Name) -> Bool {
